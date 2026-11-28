@@ -429,8 +429,8 @@ def build_apply_script(
     lines.extend(
         [
             "",
-            "# 4. Ensure ru_ips.nft exists before fw4 check.",
-            "if [ ! -f /etc/vpn-pbr/ru_ips.nft ] && [ -x /etc/vpn-pbr/update-ru-ips.sh ]; then",
+            "# 4. Ensure ru_ips.nft and ru_ips6.nft exist before fw4 check.",
+            "if ( [ ! -f /etc/vpn-pbr/ru_ips.nft ] || [ ! -f /etc/vpn-pbr/ru_ips6.nft ] ) && [ -x /etc/vpn-pbr/update-ru-ips.sh ]; then",
             "  /etc/vpn-pbr/update-ru-ips.sh",
             "fi",
             "",
@@ -457,6 +457,7 @@ def build_apply_script(
             "    /etc/init.d/firewall restart || true",
             "    /etc/init.d/https-dns-proxy restart || true",
             "    /etc/init.d/dnsmasq restart || true",
+            "    /etc/init.d/odhcpd restart || true",
             "    /etc/init.d/cron restart || true",
             "  fi",
             ") </dev/null >/dev/null 2>&1 &",
@@ -476,6 +477,7 @@ def build_apply_script(
         lines.append("/etc/init.d/https-dns-proxy restart")
     if "dnsmasq" in plan.triggers:
         lines.append("/etc/init.d/dnsmasq restart")
+        lines.append("/etc/init.d/odhcpd restart")
     if "cron" in plan.triggers:
         lines.append("/etc/init.d/cron restart")
 

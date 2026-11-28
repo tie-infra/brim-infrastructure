@@ -9,7 +9,10 @@ in
 {
   networking.amneziawg.interfaces = {
     awg0 = {
-      ips = [ "10.66.0.1/30" ];
+      ips = [
+        "10.66.0.1/30"
+        "fd66:66:0::1/64"
+      ];
       # Aeza's eth0 underlay PMTU is 1452B. With IPv4+UDP (28B), AWG+AEAD (32B),
       # S4=24, and ContentPaddingAddition 0-32 (up to 48B aligned), 1300 leaves
       # 20B headroom below 1452B so large packets never blackhole.
@@ -50,7 +53,10 @@ in
           presharedKeyFile = config.sops.secrets."amneziawg/broom/preshared-key".path;
           endpoint = "broom.brim.su:41763";
           persistentKeepalive = "15-20";
-          allowedIPs = [ "10.66.0.2/32" ];
+          allowedIPs = [
+            "10.66.0.2/32"
+            "fd66:66:0::2/128"
+          ];
         }
       ];
     };

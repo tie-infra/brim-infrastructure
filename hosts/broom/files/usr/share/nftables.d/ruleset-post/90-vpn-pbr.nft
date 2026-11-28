@@ -43,6 +43,39 @@ table inet vpn_pbr {
 		timeout 1d
 	}
 
+	set local_ips6 {
+		type ipv6_addr
+		flags interval
+		elements = {
+			::1/128,
+			fc00::/7,
+			fe80::/10,
+			ff00::/8,
+			2a01:e5c0:4ce3:6600::/64
+		}
+	}
+
+	set bypass_ips6 {
+		type ipv6_addr
+		flags interval
+		elements = {
+			2a00:f440:0:614::/64
+		}
+	}
+
+	set ru_ips6 {
+		type ipv6_addr
+		flags interval
+		auto-merge
+		include "/etc/vpn-pbr/ru_ips6.nft"
+	}
+
+	set ru_dns_ips6 {
+		type ipv6_addr
+		flags timeout
+		timeout 1d
+	}
+
 	chain prerouting {
 		type filter hook prerouting priority mangle; policy accept;
 
@@ -51,9 +84,8 @@ table inet vpn_pbr {
 		# ports) so return traffic from LAN always leaves via WAN.
 		iifname "wan" ct state new counter ct mark set ct mark | 0x2
 
-		# Policy-route only IPv4 traffic originating from br-lan.
+		# Policy-route only traffic originating from br-lan.
 		iifname != "br-lan" return
-		meta nfproto != ipv4 return
 
 		# Keep replies to WAN-initiated connections on WAN.
 		ct mark & 0x2 != 0 counter return
@@ -61,13 +93,21 @@ table inet vpn_pbr {
 		# Forced DNS (53/853) is handled locally by dnsmasq / https-dns-proxy.
 		meta l4proto { tcp, udp } th dport { 53, 853 } return
 
-		# Direct WAN bypass for local subnets, VPS/DNS endpoints, RU GeoIP, and RU DNS.
-		ip daddr @local_ips return
-		ip daddr @bypass_ips counter return
-		ip daddr @ru_ips counter return
-		ip daddr @ru_dns_ips counter return
+		# IPv4 split routing: RU/local/bypass stay on Lovit WAN; foreign goes to awg0.
+		meta nfproto ipv4 ip daddr @local_ips return
+		meta nfproto ipv4 ip daddr @bypass_ips counter return
+		meta nfproto ipv4 ip daddr @ru_ips counter return
+		meta nfproto ipv4 ip daddr @ru_dns_ips counter return
+		meta nfproto ipv4 counter meta mark set meta mark | 0x1 return
 
-		# Mark all remaining foreign LAN IPv4 traffic for routing table 100 (awg0).
-		counter meta mark set meta mark | 0x1
+		# IPv6 split routing via NAT66 over awg0:
+		# Lovit has no IPv6, so unmarked packets hit main table (no ::/0) and
+		# immediately trigger ICMPv6 No Route -> RFC 8305 Happy Eyeballs falls
+		# back to direct Russian IPv4 in <1ms without sending RU traffic abroad.
+		meta nfproto ipv6 ip6 daddr @local_ips6 return
+		meta nfproto ipv6 ip6 daddr @bypass_ips6 counter return
+		meta nfproto ipv6 ip6 daddr @ru_ips6 counter return
+		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 counter return
+		meta nfproto ipv6 counter meta mark set meta mark | 0x1
 	}
 }

@@ -85,6 +85,18 @@
       "triggers": ["network"],
       "sections": [
         {
+          "section": "lan",
+          "type": "interface",
+          "deleteOptions": [
+            "ip6assign"
+          ],
+          "lists": {
+            "ip6addr": [
+              "2a01:e5c0:4ce3:6600::1/64"
+            ]
+          }
+        },
+        {
           "section": "wan",
           "type": "interface",
           "options": {
@@ -142,7 +154,8 @@
           },
           "lists": {
             "addresses": [
-              "10.66.0.2/30"
+              "10.66.0.2/30",
+              "fd66:66:0::2/64"
             ]
           }
         },
@@ -159,7 +172,8 @@
           },
           "lists": {
             "allowed_ips": [
-              "0.0.0.0/0"
+              "0.0.0.0/0",
+              "::/0"
             ]
           }
         },
@@ -173,6 +187,15 @@
           }
         },
         {
+          "section": "vpn_default6",
+          "type": "route6",
+          "options": {
+            "interface": "awg0",
+            "target": "::/0",
+            "table": "100"
+          }
+        },
+        {
           "section": "vpn_src_rule",
           "type": "rule",
           "options": {
@@ -182,8 +205,26 @@
           }
         },
         {
+          "section": "vpn_src_rule6",
+          "type": "rule6",
+          "options": {
+            "src": "fd66:66:0::2/128",
+            "lookup": "100",
+            "priority": "100"
+          }
+        },
+        {
           "section": "vpn_mark_rule",
           "type": "rule",
+          "options": {
+            "mark": "0x1/0x1",
+            "lookup": "100",
+            "priority": "200"
+          }
+        },
+        {
+          "section": "vpn_mark_rule6",
+          "type": "rule6",
           "options": {
             "mark": "0x1/0x1",
             "lookup": "100",
@@ -198,13 +239,35 @@
         {
           "section": "@dnsmasq[0]",
           "options": {
-            "filter_aaaa": "1",
+            "filter_aaaa": "0",
             "filter_a": "0",
             "noresolv": "1"
           },
           "deleteOptions": [
             "address"
           ]
+        },
+        {
+          "section": "lan",
+          "type": "dhcp",
+          "options": {
+            "interface": "lan",
+            "dhcpv4": "server",
+            "dhcpv6": "server",
+            "ra": "server",
+            "ra_slaac": "1",
+            "ra_default": "1",
+            "ra_mtu": "1300",
+            "ndp": "disabled"
+          },
+          "lists": {
+            "ra_flags": [
+              "other-config"
+            ],
+            "dns": [
+              "2a01:e5c0:4ce3:6600::1"
+            ]
+          }
         },
         {
           "section": "host_flashforge_am5",
@@ -270,6 +333,38 @@
               "yastatic.net"
             ]
           }
+        },
+        {
+          "section": "ru_dns6",
+          "type": "ipset",
+          "options": {
+            "table_family": "inet",
+            "table": "vpn_pbr",
+            "family": "6"
+          },
+          "lists": {
+            "name": [
+              "ru_dns_ips6"
+            ],
+            "domain": [
+              "ru",
+              "su",
+              "xn--p1ai",
+              "2gis.com",
+              "avito.st",
+              "brimworld.online",
+              "ozonusercontent.com",
+              "userapi.com",
+              "vk.com",
+              "vk.me",
+              "vkuseraudio.net",
+              "vkuserlive.net",
+              "vkuservideo.net",
+              "wbstatic.net",
+              "yandex.net",
+              "yastatic.net"
+            ]
+          }
         }
       ]
     },
@@ -285,6 +380,7 @@
             "output": "ACCEPT",
             "forward": "DROP",
             "masq": "1",
+            "masq6": "1",
             "mtu_fix": "1"
           },
           "lists": {

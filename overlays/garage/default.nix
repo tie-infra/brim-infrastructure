@@ -23,10 +23,19 @@ in
       hash = "sha256-CHOpkA4JZX9ZxLScKW3XsGVp4zFBXHFXmUFcY07tRJg=";
     };
 
+    # buildRustPackage copies buildFeatures into cargoBuildFeatures /
+    # cargoCheckFeatures before mkDerivation, so overrideAttrs must update
+    # those hook attributes directly.
     buildFeatures = (old.buildFeatures or [ ]) ++ [ "webadmin" ];
+    cargoBuildFeatures = (old.cargoBuildFeatures or [ ]) ++ [ "webadmin" ];
+    cargoCheckFeatures = (old.cargoCheckFeatures or [ ]) ++ [ "webadmin" ];
 
     env = (old.env or { }) // {
       GARAGE_WEBADMIN_DIST = final.garage-webadmin;
     };
+
+    postInstall = (old.postInstall or "") + ''
+      "$out/bin/garage" --version | grep -q 'webadmin'
+    '';
   });
 }

@@ -21,20 +21,20 @@ let
   garageAdminPort = 3903;
 
   garageS3Region = "garage";
-
-  garageUiPort = 3919;
 in
 {
   services.caddy.settings.apps.http.servers.default = {
     routes = [
       {
+        # Garage v2.6+ serves the official embedded Web Admin UI directly on
+        # its admin port (/ -> /ui/) alongside the authenticated /v2/* API.
         match = [ { host = [ uiHost ]; } ];
         handle = [
           {
             handler = "reverse_proxy";
             upstreams = [
               {
-                dial = "localhost:${toString garageUiPort}";
+                dial = "localhost:${toString garageAdminPort}";
               }
             ];
           }
@@ -105,31 +105,6 @@ in
     ];
   };
 
-  services.garage-ui = {
-    enable = true;
-    adminTokenFile = config.sops.secrets."garage/admin-token".path;
-    settings = {
-      server = {
-        host = "::1";
-        port = garageUiPort;
-        domain = uiHost;
-        protocol = "https";
-        root_url = "https://${uiHost}";
-      };
-      garage = {
-        endpoint = "http://localhost:${toString garageS3ApiPort}";
-        region = garageS3Region;
-        admin_endpoint = "http://localhost:${toString garageAdminPort}";
-      };
-      auth.token.enabled = true;
-    };
-  };
-
-  systemd.services.garage-ui = {
-    after = [ config.systemd.services.garage.name ];
-    wants = [ config.systemd.services.garage.name ];
-  };
-
   services.garage = {
     enable = true;
     settings = {
@@ -148,6 +123,7 @@ in
         s3_region = garageS3Region;
         api_bind_addr = "[::]:${toString garageS3ApiPort}";
         root_domain = "." + s3ApiHost;
+        public_endpoint = "https://${s3ApiHost}";
       };
 
       s3_web = {
@@ -159,6 +135,7 @@ in
         api_bind_addr = "[::]:${toString garageAdminPort}";
         admin_token_file = config.sops.secrets."garage/admin-token".path;
         metrics_token_file = config.sops.secrets."garage/metrics-token".path;
+        metrics_require_token = true;
       };
     };
   };
@@ -192,10 +169,7 @@ in
     mode = "0440"; # u=r,g=r,o=
     group = config.users.groups.garage.name;
     sopsFile = ../../secrets/brim.sops.yaml;
-    restartUnits = [
-      config.systemd.services.garage.name
-      config.systemd.services.garage-ui.name
-    ];
+    restartUnits = [ config.systemd.services.garage.name ];
   };
 
   sops.secrets."garage/metrics-token" = {

@@ -30,6 +30,7 @@ let
     "Serg_Denisoff"
     "leoden7"
     "dtv46"
+    "berlord"
   ];
 
   ruDomainSuffixes = [

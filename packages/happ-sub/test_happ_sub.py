@@ -1,22 +1,21 @@
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
+import io
 import json
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import happ_sub as mod
 
 
 def make_marzban_token(username: str, secret: str, ts: int = 1700000000) -> str:
-    payload = f"{username},{ts}".encode("utf-8")
-    payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-    sig = base64.urlsafe_b64encode(
-        hashlib.sha256((payload_b64 + secret).encode("utf-8")).digest()
-    ).decode("ascii").rstrip("=")[:10]
-    return payload_b64 + sig
+    return mod.make_marzban_token(username, secret, ts=ts)
 
 
 def make_hs256_jwt(payload: dict, secret: str) -> str:
@@ -100,10 +99,54 @@ class TestHappSub(unittest.TestCase):
         self.assertIn("hy2-brim-pass", decoded)
         self.assertIn("11111111-1111-4111-8111-111111111111", decoded)
 
-    def test_disallowed_user_berlord_returns_404(self) -> None:
-        token = make_marzban_token("berlord", self.SECRET)
+    def test_disallowed_user_returns_404(self) -> None:
+        token = make_marzban_token("unknown_user", self.SECRET)
         status, _, _ = self._get(f"/sub/{token}")
         self.assertEqual(status, 404)
+
+    def test_token_cli_with_secret_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            secret_file = Path(td) / "secret"
+            secret_file.write_text(self.SECRET + "\n", encoding="utf-8")
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = mod.main(
+                    [
+                        "happ-sub",
+                        "token",
+                        "brim",
+                        "--secret-file",
+                        str(secret_file),
+                        "--timestamp",
+                        "1700000000",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            url = stdout.getvalue().strip()
+            self.assertTrue(url.startswith("https://vpn.brim.su:8000/sub/"))
+            token = url.rsplit("/sub/", 1)[1]
+            self.assertEqual(mod.validate_token(token, self.SECRET), "brim")
+
+            stdout_raw = io.StringIO()
+            with contextlib.redirect_stdout(stdout_raw):
+                rc_raw = mod.main(
+                    [
+                        "happ-sub",
+                        "token",
+                        "brim",
+                        "--secret-file",
+                        str(secret_file),
+                        "--timestamp",
+                        "1700000000",
+                        "--raw",
+                    ]
+                )
+            self.assertEqual(rc_raw, 0)
+            self.assertEqual(stdout_raw.getvalue().strip(), token)
+
+        with self.assertRaises(ValueError):
+            mod.make_marzban_token("bad,user", self.SECRET)
 
     def test_tampered_and_wrong_access_tokens_return_404(self) -> None:
         good = make_marzban_token("brim", self.SECRET)

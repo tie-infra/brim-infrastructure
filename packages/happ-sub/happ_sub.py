@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ import os
 import signal
 import socket
 import socketserver
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -59,6 +61,19 @@ def b64url_decode(segment: str) -> bytes:
 
 def b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def make_marzban_token(username: str, secret: str, ts: int | None = None) -> str:
+    """Create a Marzban-compatible subscription hash token for `username`."""
+    if not username or "," in username or any(ch.isspace() for ch in username):
+        raise ValueError(f"invalid username for Marzban token: {username!r}")
+    if not secret:
+        raise ValueError("empty Marzban secret")
+    issued_at = int(time.time()) if ts is None else int(ts)
+    payload_b64 = b64url_encode(f"{username},{issued_at}".encode("utf-8"))
+    digest = hashlib.sha256((payload_b64 + secret).encode("utf-8")).digest()
+    sig = b64url_encode(digest)[:10]
+    return payload_b64 + sig
 
 
 def validate_token(token: str, secret: str, now: float | None = None) -> str | None:
@@ -256,9 +271,64 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         super().__init__(server_address, handler_cls)
 
 
+def _run_token_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="happ-sub token",
+        description="Mint a Marzban-compatible Happ subscription URL or token.",
+    )
+    parser.add_argument("username", help="VPN username (must match hosts/brim/sing-box.nix)")
+    secret_group = parser.add_mutually_exclusive_group()
+    secret_group.add_argument(
+        "--sops",
+        default="secrets/brim.sops.yaml",
+        help="SOPS YAML file containing happ-sub.marzban-jwt-secret (default: secrets/brim.sops.yaml)",
+    )
+    secret_group.add_argument(
+        "--secret-file",
+        default=None,
+        help="Path to a plaintext file containing the Marzban JWT secret (e.g. /run/secrets/...)",
+    )
+    parser.add_argument(
+        "--base-url",
+        default="https://vpn.brim.su:8000",
+        help="Public subscription server base URL (default: https://vpn.brim.su:8000)",
+    )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print only the raw token instead of the full subscription URL",
+    )
+    parser.add_argument(
+        "--timestamp",
+        type=int,
+        default=None,
+        help="Optional Unix timestamp to embed in the token (defaults to current time)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.secret_file is not None:
+        secret = Path(args.secret_file).read_text(encoding="utf-8").strip()
+    else:
+        raw_json = subprocess.check_output(
+            ["sops", "--decrypt", "--output-type", "json", str(args.sops)],
+            text=True,
+        )
+        secret = str(json.loads(raw_json)["happ-sub"]["marzban-jwt-secret"]).strip()
+
+    token = make_marzban_token(args.username, secret, ts=args.timestamp)
+    if args.raw:
+        print(token)
+    else:
+        print(f"{args.base_url.rstrip('/')}/sub/{token}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "token":
+        return _run_token_cli(argv[2:])
+
     if len(argv) != 2:
-        print(f"usage: {argv[0]} <config.json>", file=sys.stderr)
+        print(f"usage: {argv[0]} <config.json> | token <username> [options]", file=sys.stderr)
         return 2
 
     cred_dir_env = os.environ.get("CREDENTIALS_DIRECTORY")

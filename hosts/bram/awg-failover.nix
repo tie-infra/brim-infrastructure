@@ -27,9 +27,20 @@ in
     nftTable = "inet vpn-nat";
     nftChain = "postrouting-v4";
 
+    extraTunnels = [
+      {
+        interface = "awg1";
+        label = "Релей brim";
+        peerPublicKey = "sZpVV3vdCrbzycxQqawu87A1t1alLPdCuqUj8dze0yg=";
+        tunnelLocalIp = "10.66.1.1";
+        tunnelPeerIp = "10.66.1.2";
+      }
+    ];
+
     telegramBotTokenFile = config.sops.secrets."awg-failover/telegram-bot-token".path;
     telegramChatIdFile = config.sops.secrets."awg-failover/telegram-chat-id".path;
-    # Uncomment once awg-failover/cheburcheck-api-token is added to secrets/bram.sops.yaml:
+    # Uncomment together with the sops.secrets block below once
+    # awg-failover/cheburcheck-api-token is added to secrets/bram.sops.yaml:
     # cheburcheckApiTokenFile = config.sops.secrets."awg-failover/cheburcheck-api-token".path;
   };
 
@@ -42,4 +53,9 @@ in
     sopsFile = ../../secrets/bram.sops.yaml;
     restartUnits = [ failoverService ];
   };
+
+  # sops.secrets."awg-failover/cheburcheck-api-token" = {
+  #   sopsFile = ../../secrets/bram.sops.yaml;
+  #   restartUnits = [ failoverService ];
+  # };
 }

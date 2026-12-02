@@ -37,10 +37,44 @@ table inet vpn_pbr {
 		include "/etc/vpn-pbr/ru_ips.nft"
 	}
 
-	set ru_dns_ips {
+	set ru_dns_ips4 {
 		type ipv4_addr
 		flags timeout
 		timeout 1d
+	}
+
+	# Valve Steam Datagram Relay (SDR) & Steam CM/STUN IPv4 prefixes
+	# (collapsed from https://api.steampowered.com/ISteamApps/GetSDRConfig/v1?appid=1203620).
+	# Only UDP STUN (3478) and SDR/game relay ports (27015-27200) bypass awg0 so
+	# 1328B SDR probes/chunks avoid awg0's 1300B MTU blackhole and ICE P2P NAT
+	# punching matches direct RU peer traffic; Steam Store/Community TCP stays on VPN.
+	set valve_sdr_ips {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = {
+			45.121.184.0/24,
+			89.222.108.0/24,
+			89.222.117.0/24,
+			103.10.124.0/23,
+			103.28.54.0/24,
+			146.66.152.0/24,
+			146.66.155.0/24,
+			152.233.52.0/24,
+			155.133.224.0/22,
+			155.133.230.0/24,
+			155.133.238.0/24,
+			155.133.244.0/24,
+			155.133.246.0/24,
+			155.133.248.0/23,
+			155.133.252.0/24,
+			155.133.255.0/24,
+			162.254.192.0/21,
+			185.25.180.0/24,
+			185.25.182.0/23,
+			205.196.6.0/24,
+			212.102.63.0/24
+		}
 	}
 
 	set local_ips6 {
@@ -97,17 +131,22 @@ table inet vpn_pbr {
 		meta nfproto ipv4 ip daddr @local_ips return
 		meta nfproto ipv4 ip daddr @bypass_ips counter return
 		meta nfproto ipv4 ip daddr @ru_ips counter return
-		meta nfproto ipv4 ip daddr @ru_dns_ips counter return
+		meta nfproto ipv4 ip daddr @ru_dns_ips4 counter return
+		meta nfproto ipv4 ip daddr @valve_sdr_ips udp dport { 3478, 27015-27200 } counter return
 		meta nfproto ipv4 counter meta mark set meta mark | 0x1 return
 
 		# IPv6 split routing via NAT66 over awg0:
-		# Lovit has no IPv6, so unmarked packets hit main table (no ::/0) and
-		# immediately trigger ICMPv6 No Route -> RFC 8305 Happy Eyeballs falls
-		# back to direct Russian IPv4 in <1ms without sending RU traffic abroad.
+		# Lovit has no IPv6, so bypassed/RU IPv6 destinations cannot be routed
+		# over WAN. Reject them immediately with TCP RST / ICMPv6 port-unreach
+		# instead of falling through to ICMPv6 No Route (which Windows TCP
+		# ignores for 21s before failing over to IPv4 in WinSCP, SSH, etc.).
 		meta nfproto ipv6 ip6 daddr @local_ips6 return
-		meta nfproto ipv6 ip6 daddr @bypass_ips6 counter return
-		meta nfproto ipv6 ip6 daddr @ru_ips6 counter return
-		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 counter return
+		meta nfproto ipv6 ip6 daddr @bypass_ips6 meta l4proto tcp counter reject with tcp reset
+		meta nfproto ipv6 ip6 daddr @bypass_ips6 counter reject with icmpv6 port-unreachable
+		meta nfproto ipv6 ip6 daddr @ru_ips6 meta l4proto tcp counter reject with tcp reset
+		meta nfproto ipv6 ip6 daddr @ru_ips6 counter reject with icmpv6 port-unreachable
+		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 meta l4proto tcp counter reject with tcp reset
+		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 counter reject with icmpv6 port-unreachable
 		meta nfproto ipv6 counter meta mark set meta mark | 0x1
 	}
 }

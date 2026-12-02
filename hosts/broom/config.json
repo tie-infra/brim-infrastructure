@@ -35,6 +35,17 @@
       "source": "hosts/broom/files/etc/apk/repositories.d/customfeeds.list",
       "dest": "/etc/apk/repositories.d/customfeeds.list",
       "mode": "0644"
+    },
+    {
+      "source": "hosts/broom/files/etc/hotplug.d/iface/90-wol-arp",
+      "dest": "/etc/hotplug.d/iface/90-wol-arp",
+      "mode": "0755"
+    },
+    {
+      "source": "hosts/broom/files/etc/init.d/dnsmasq-v4only",
+      "dest": "/etc/init.d/dnsmasq-v4only",
+      "mode": "0755",
+      "triggers": ["dnsmasq-v4only"]
     }
   ],
   "uci": {
@@ -235,17 +246,25 @@
     },
     "dhcp": {
       "triggers": ["dnsmasq"],
+      "deleteSections": [
+        "ru_dns6"
+      ],
       "sections": [
         {
           "section": "@dnsmasq[0]",
           "options": {
             "filter_aaaa": "0",
             "filter_a": "0",
-            "noresolv": "1"
+            "noresolv": "1",
+            "local": "/lan/s3.brim.su/join.brim.su/",
+            "extraconftext": "server=/ru/su/xn--p1ai/2gis.com/avito.st/brimworld.online/kod-api.com/kodikplay.com/kodikplayer.com/ozonusercontent.com/steamcontent.com/userapi.com/vk.com/vk.me/vkuseraudio.net/vkuserlive.net/vkuservideo.net/wbstatic.net/yandex.net/yastatic.net/127.0.0.1#5354"
           },
-          "deleteOptions": [
-            "address"
-          ]
+          "lists": {
+            "address": [
+              "/s3.brim.su/185.148.38.208",
+              "/join.brim.su/185.148.38.208"
+            ]
+          }
         },
         {
           "section": "lan",
@@ -303,47 +322,40 @@
           }
         },
         {
-          "section": "ru_dns",
-          "type": "ipset",
+          "section": "host_brim_pc2",
+          "type": "host",
+          "replaceAnonymousByName": "BrimPC-2",
           "options": {
-            "table_family": "inet",
-            "table": "vpn_pbr",
-            "family": "4"
-          },
-          "lists": {
-            "name": [
-              "ru_dns_ips"
-            ],
-            "domain": [
-              "ru",
-              "su",
-              "xn--p1ai",
-              "2gis.com",
-              "avito.st",
-              "brimworld.online",
-              "ozonusercontent.com",
-              "userapi.com",
-              "vk.com",
-              "vk.me",
-              "vkuseraudio.net",
-              "vkuserlive.net",
-              "vkuservideo.net",
-              "wbstatic.net",
-              "yandex.net",
-              "yastatic.net"
-            ]
+            "name": "BrimPC-2",
+            "mac": "9C:6B:00:CD:6A:B3",
+            "ip": "192.168.1.175",
+            "leasetime": "12h"
           }
         },
         {
-          "section": "ru_dns6",
+          "section": "host_waifu",
+          "type": "host",
+          "replaceAnonymousByName": "WAIFU",
+          "options": {
+            "name": "WAIFU",
+            "mac": "18:C0:4D:AA:AF:7F",
+            "ip": "192.168.1.125",
+            "leasetime": "12h"
+          }
+        },
+        {
+          "section": "ru_dns",
           "type": "ipset",
+          "deleteOptions": [
+            "family"
+          ],
           "options": {
             "table_family": "inet",
-            "table": "vpn_pbr",
-            "family": "6"
+            "table": "vpn_pbr"
           },
           "lists": {
             "name": [
+              "ru_dns_ips4",
               "ru_dns_ips6"
             ],
             "domain": [
@@ -353,7 +365,11 @@
               "2gis.com",
               "avito.st",
               "brimworld.online",
+              "kod-api.com",
+              "kodikplay.com",
+              "kodikplayer.com",
               "ozonusercontent.com",
+              "steamcontent.com",
               "userapi.com",
               "vk.com",
               "vk.me",
@@ -430,6 +446,69 @@
             "icmp_type": [
               "echo-request"
             ]
+          }
+        },
+        {
+          "section": "allow_bram_wol",
+          "type": "rule",
+          "options": {
+            "name": "Allow-Bram-WoL",
+            "src": "vpn",
+            "dest": "lan",
+            "src_ip": "10.66.0.1",
+            "dest_ip": "192.168.1.254",
+            "proto": "udp",
+            "dest_port": "9",
+            "target": "ACCEPT",
+            "family": "ipv4"
+          }
+        },
+        {
+          "section": "allow_bram_lan_ping",
+          "type": "rule",
+          "options": {
+            "name": "Allow-Bram-LAN-Ping",
+            "src": "vpn",
+            "dest": "lan",
+            "src_ip": "10.66.0.1",
+            "proto": "icmp",
+            "target": "ACCEPT",
+            "family": "ipv4"
+          },
+          "lists": {
+            "dest_ip": [
+              "192.168.1.125",
+              "192.168.1.175"
+            ],
+            "icmp_type": [
+              "echo-request"
+            ]
+          }
+        },
+        {
+          "section": "nat_bram_ping_brim",
+          "type": "nat",
+          "options": {
+            "name": "SNAT-Bram-Ping-BrimPC2",
+            "src": "lan",
+            "src_ip": "10.66.0.1",
+            "dest_ip": "192.168.1.175",
+            "proto": "icmp",
+            "target": "MASQUERADE",
+            "family": "ipv4"
+          }
+        },
+        {
+          "section": "nat_bram_ping_waifu",
+          "type": "nat",
+          "options": {
+            "name": "SNAT-Bram-Ping-WAIFU",
+            "src": "lan",
+            "src_ip": "10.66.0.1",
+            "dest_ip": "192.168.1.125",
+            "proto": "icmp",
+            "target": "MASQUERADE",
+            "family": "ipv4"
           }
         },
         {

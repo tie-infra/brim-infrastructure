@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# Lightweight loopback-only IPv4-only dnsmasq helper (--filter-AAAA) used by
+# main dnsmasq for all ru_dns direct-WAN domains (Lovit WAN has no IPv6, so
+# stripping AAAA prevents IPv6 connection stalls in clients without Happy
+# Eyeballs such as Steam, WinSCP, SSH, and game launchers).
+
+START=18
+STOP=82
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/dnsmasq -k \
+		-C /dev/null \
+		--port=5354 \
+		--listen-address=127.0.0.1 \
+		--bind-interfaces \
+		--no-resolv \
+		--no-hosts \
+		--filter-AAAA \
+		--server=127.0.0.1#5053 \
+		--cache-size=256 \
+		--pid-file \
+		--user=dnsmasq \
+		--group=dnsmasq
+	procd_set_param respawn
+	procd_close_instance
+}

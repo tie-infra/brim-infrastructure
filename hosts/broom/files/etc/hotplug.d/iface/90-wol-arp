@@ -1,0 +1,7 @@
+#!/bin/sh
+# Keep a permanent L2 broadcast neighbor entry on br-lan so Wake-on-LAN UDP/9
+# magic packets forwarded from bram (10.66.0.1) via awg0 are broadcast across
+# the home Ethernet switch even after powered-off PCs age out of ARP.
+[ "${ACTION:-}" = "ifup" ] || exit 0
+[ "${INTERFACE:-}" = "lan" ] || exit 0
+ip neigh replace 192.168.1.254 lladdr ff:ff:ff:ff:ff:ff nud permanent dev br-lan

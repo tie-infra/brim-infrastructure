@@ -122,14 +122,56 @@ class BroomDeployTests(unittest.TestCase):
             changed_files=[{"dest": "/etc/crontabs/root", "mode": "0600"}],
             uci_commands={"firewall": ["uci set firewall.vpn=zone", "uci commit firewall"]},
             diff_lines=["uci [section] firewall.vpn=zone"],
-            triggers={"firewall", "cron"},
+            triggers={"firewall", "dnsmasq-v4only", "dnsmasq", "cron"},
         )
         script = bd.build_apply_script(plan, "/tmp/broom-stage-1234", "deadbeef", 60, ["/etc/config"])
         self.assertIn("fw4 check", script)
         self.assertIn("sleep 60", script)
         self.assertIn("/etc/init.d/firewall restart", script)
-        self.assertIn("/etc/init.d/cron restart", script)
-        self.assertNotIn("/etc/init.d/network reload", script.split("# 7. Reload")[1])
+        reload_section = script.split("# 7. Reload")[1]
+        self.assertIn("/etc/init.d/dnsmasq-v4only enable", reload_section)
+        self.assertIn("/etc/init.d/dnsmasq-v4only restart", reload_section)
+        self.assertLess(
+            reload_section.index("/etc/init.d/dnsmasq-v4only restart"),
+            reload_section.index("/etc/init.d/dnsmasq restart"),
+        )
+        self.assertIn("/etc/init.d/cron restart", reload_section)
+        self.assertNotIn("/etc/init.d/network reload", reload_section)
+
+    def test_compute_plan_deletes_obsolete_named_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = {
+                "uci": {
+                    "dhcp": {
+                        "triggers": ["dnsmasq"],
+                        "deleteSections": ["ru_dns6"],
+                        "sections": [],
+                    }
+                }
+            }
+            remote_with_old = bd.RemoteState(
+                packages=set(),
+                file_hashes={},
+                uci_sections={"dhcp": {"ru_dns": "ipset", "ru_dns6": "ipset"}},
+                uci_options={"dhcp": {}},
+                secret_hashes={},
+            )
+            plan = bd.compute_plan(spec, root, {}, remote_with_old)
+            self.assertTrue(plan.has_changes)
+            self.assertEqual(plan.triggers, {"dnsmasq"})
+            self.assertIn("uci [delete-section] dhcp.ru_dns6", plan.diff_lines)
+            self.assertIn("uci -q delete dhcp.ru_dns6 || true", plan.uci_commands["dhcp"])
+
+            remote_clean = bd.RemoteState(
+                packages=set(),
+                file_hashes={},
+                uci_sections={"dhcp": {"ru_dns": "ipset"}},
+                uci_options={"dhcp": {}},
+                secret_hashes={},
+            )
+            plan_clean = bd.compute_plan(spec, root, {}, remote_clean)
+            self.assertFalse(plan_clean.has_changes)
 
 
 if __name__ == "__main__":

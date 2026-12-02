@@ -320,6 +320,11 @@ def compute_plan(
             pkg_cmds.append(f"uci -q delete {sh_quote(f'{pkg}.{anon_id}')} || true")
             diff_lines.append(f"uci [migrate] delete anonymous {pkg}.{anon_id}")
 
+        for del_sec in pkg_cfg.get("deleteSections", []):
+            if del_sec in pkg_sections:
+                pkg_cmds.append(f"uci -q delete {sh_quote(f'{pkg}.{del_sec}')} || true")
+                diff_lines.append(f"uci [delete-section] {pkg}.{del_sec}")
+
         for sec_cfg in pkg_cfg.get("sections", []):
             sec = sec_cfg["section"]
             sec_type = sec_cfg.get("type")
@@ -456,6 +461,7 @@ def build_apply_script(
             "    ifup awg0 || true",
             "    /etc/init.d/firewall restart || true",
             "    /etc/init.d/https-dns-proxy restart || true",
+            "    [ -x /etc/init.d/dnsmasq-v4only ] && /etc/init.d/dnsmasq-v4only restart || true",
             "    /etc/init.d/dnsmasq restart || true",
             "    /etc/init.d/odhcpd restart || true",
             "    /etc/init.d/cron restart || true",
@@ -475,6 +481,9 @@ def build_apply_script(
         lines.append("/etc/init.d/firewall restart")
     if "https-dns-proxy" in plan.triggers:
         lines.append("/etc/init.d/https-dns-proxy restart")
+    if "dnsmasq-v4only" in plan.triggers:
+        lines.append("/etc/init.d/dnsmasq-v4only enable")
+        lines.append("/etc/init.d/dnsmasq-v4only restart")
     if "dnsmasq" in plan.triggers:
         lines.append("/etc/init.d/dnsmasq restart")
         lines.append("/etc/init.d/odhcpd restart")
@@ -581,6 +590,8 @@ def main(argv: list[str]) -> int:
         "/etc/vpn-pbr/update-ru-ips.sh",
         "/etc/crontabs/root",
         "/etc/apk/repositories.d/customfeeds.list",
+        "/etc/hotplug.d/iface/90-wol-arp",
+        "/etc/init.d/dnsmasq-v4only",
     ]
     apply_script = build_apply_script(plan, stage_dir, nonce, rollback_timeout, backup_paths)
 

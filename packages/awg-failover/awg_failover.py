@@ -1248,14 +1248,24 @@ def dashboard_keyboard(active_view: str = "status", has_wol: bool = False) -> di
     return {"inline_keyboard": rows}
 
 
-def wol_keyboard(statuses: list[tuple[WolTarget, bool, float | None]]) -> dict[str, Any]:
+def wol_keyboard(
+    statuses: list[tuple[WolTarget, bool, float | None]],
+    waking_ids: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     rows: list[list[dict[str, str]]] = []
+    offline_count = 0
     for target, online, _rtt in statuses:
         if online:
             text = f"🟢 {target.label} (онлайн) · послать WoL"
+        elif target.id in waking_ids:
+            offline_count += 1
+            text = f"⏳ {target.label} включается… · повторить"
         else:
+            offline_count += 1
             text = f"⚡ Включить {target.label}"
         rows.append([{"text": text, "callback_data": f"cb:wol_wake:{target.id}"}])
+    if len(statuses) >= 2 and offline_count >= 1:
+        rows.append([{"text": "⚡ Включить все выключенные", "callback_data": "cb:wol_wake_all"}])
     rows.append(
         [
             {"text": "🔄 Обновить", "callback_data": "cb:wol"},
@@ -1265,7 +1275,11 @@ def wol_keyboard(statuses: list[tuple[WolTarget, bool, float | None]]) -> dict[s
     return {"inline_keyboard": rows}
 
 
-def render_wol_view(statuses: list[tuple[WolTarget, bool, float | None]]) -> str:
+def render_wol_view(
+    statuses: list[tuple[WolTarget, bool, float | None]],
+    waking_ids: set[str] | frozenset[str] = frozenset(),
+    note: str | None = None,
+) -> str:
     if not statuses:
         return "🔌 <b>Wake-on-LAN</b>\n\nЦели не настроены."
     lines = ["🔌 <b>Домашние ПК · Wake-on-LAN</b>", ""]
@@ -1273,9 +1287,13 @@ def render_wol_view(statuses: list[tuple[WolTarget, bool, float | None]]) -> str
         if online:
             rtt_s = f" (<code>{rtt:.1f} ms</code>)" if rtt is not None else ""
             lines.append(f"🟢 <b>{esc(target.label)}</b> — онлайн{rtt_s}")
+        elif target.id in waking_ids:
+            lines.append(f"⏳ <b>{esc(target.label)}</b> — отправлен WoL, жду загрузки…")
         else:
             lines.append(f"⚫ <b>{esc(target.label)}</b> — выключен")
         lines.append(f"  <code>{esc(target.ip)}</code> · <code>{esc(target.mac)}</code>")
+    if note:
+        lines.extend(["", note])
     lines.extend(["", f"<i>Обновлено: {esc(now_msk_str())}</i>"])
     return "\n".join(lines)
 
@@ -1709,6 +1727,23 @@ class TelegramBotPoller:
         self.chebur_token = chebur_token
         self.stop_event = stop_event
         self.started_ts = time.time()
+        self._bot_lock = threading.Lock()
+        self._waking_targets: set[str] = set()
+        self._check_running = False
+        self._switch_running = False
+
+    def _spawn(self, name: str, fn: Any, *args: Any) -> None:
+        def _runner() -> None:
+            try:
+                fn(*args)
+            except Exception as exc:
+                log(f"ERROR in bot worker {name}: {redact_secrets(str(exc), self.bot_token, self.chebur_token)}")
+
+        threading.Thread(target=_runner, name=f"bot-{name}", daemon=True).start()
+
+    def _snapshot_waking(self) -> frozenset[str]:
+        with self._bot_lock:
+            return frozenset(self._waking_targets)
 
     def _snapshot_state(self) -> FailoverState:
         with self.state_lock:
@@ -1780,165 +1815,172 @@ class TelegramBotPoller:
             out.append((t, ok, rtt))
         return out
 
-    def _build_wol(self) -> tuple[str, dict[str, Any]]:
+    def _build_wol(self, note: str | None = None) -> tuple[str, dict[str, Any]]:
         statuses = self._collect_wol_statuses()
-        return render_wol_view(statuses), wol_keyboard(statuses)
+        waking = self._snapshot_waking()
+        return render_wol_view(statuses, waking_ids=waking, note=note), wol_keyboard(statuses, waking_ids=waking)
 
-    def _run_wol_wake(self, target_query: str, message_id: int | None) -> None:
-        target = find_wol_target(self.cfg, target_query)
-        if target is None:
-            ids = ", ".join(f"<code>{esc(t.id)}</code>" for t in self.cfg.wol_targets) or "нет"
-            self._reply_or_edit(
-                message_id,
-                f"❌ Неизвестный ПК <code>{esc(target_query)}</code>. Доступны: {ids}",
-                self._dash_kb("status"),
-            )
-            return
-
-        already_on, cur_rtt = ping_ipv4(target.ip, source_ip=self.cfg.tunnel_local_ip, count=1, timeout=1)
+    def _watch_wol_boot(self, target: WolTarget) -> None:
         try:
-            send_wol_packet(target, source_ip=self.cfg.tunnel_local_ip, repeat=3)
-        except Exception as exc:
-            err = redact_secrets(str(exc), self.bot_token, self.chebur_token)
-            self._reply_or_edit(
-                message_id,
-                f"❌ Не удалось отправить WoL для <b>{esc(target.label)}</b>: <code>{esc(err)}</code>",
-                self._dash_kb("status"),
+            booted, boot_rtt, elapsed = wait_for_wol_boot(
+                target, source_ip=self.cfg.tunnel_local_ip, timeout_sec=self.cfg.wol_wake_timeout_seconds
             )
+        finally:
+            with self._bot_lock:
+                self._waking_targets.discard(target.id)
+
+        if self.stop_event.is_set():
             return
-
-        log(f"Telegram WoL sent to {target.label} ({target.mac} via {target.broadcast_ip}:{target.port})")
-
-        if already_on:
-            rtt_s = f" (<code>{cur_rtt:.1f} ms</code>)" if cur_rtt is not None else ""
-            statuses = self._collect_wol_statuses()
-            msg = "\n".join(
-                [
-                    f"⚡ <b>Magic Packet отправлен на {esc(target.label)}</b>",
-                    f"🟢 ПК уже был онлайн{rtt_s}.",
-                    "",
-                    f"<i>{esc(now_msk_str())}</i>",
-                ]
-            )
-            self._reply_or_edit(message_id, msg, wol_keyboard(statuses))
-            return
-
-        wait_msg = "\n".join(
-            [
-                f"⚡ <b>Magic Packet отправлен на {esc(target.label)}</b>",
-                f"<code>{esc(target.mac)}</code> → <code>{esc(target.ip)}</code>",
-                f"⏳ Жду загрузки (до {self.cfg.wol_wake_timeout_seconds}с)…",
-            ]
-        )
-        if message_id is not None:
-            edit_telegram_message(self.bot_token, self.chat_id, message_id, wait_msg)
-        else:
-            message_id = send_telegram(self.bot_token, self.chat_id, wait_msg, parse_mode="HTML")
-
-        booted, boot_rtt, elapsed = wait_for_wol_boot(
-            target, source_ip=self.cfg.tunnel_local_ip, timeout_sec=self.cfg.wol_wake_timeout_seconds
-        )
-        statuses = self._collect_wol_statuses()
         if booted:
             rtt_s = f" (<code>{boot_rtt:.1f} ms</code>)" if boot_rtt is not None else ""
-            msg = "\n".join(
-                [
-                    f"🟢 <b>{esc(target.label)} включился!</b>",
-                    f"Ответил на пинг за <code>{int(round(elapsed))}с</code>{rtt_s}.",
-                    "",
-                    f"<i>{esc(now_msk_str())}</i>",
-                ]
+            msg = f"🟢 <b>{esc(target.label)} включился!</b> Ответил на пинг за <code>{int(round(elapsed))}с</code>{rtt_s}."
+        else:
+            msg = (
+                f"🟡 <b>{esc(target.label)}</b> не ответил на пинг за <code>{self.cfg.wol_wake_timeout_seconds}с</code>.\n"
+                "Возможно, ещё загружается или не включён WoL."
             )
-        else:
-            msg = "\n".join(
-                [
-                    f"🟡 <b>Magic Packet отправлен на {esc(target.label)}</b>",
-                    f"ПК пока не ответил на пинг за <code>{self.cfg.wol_wake_timeout_seconds}с</code>.",
-                    "Возможно, ещё загружается — нажми «🔄 Обновить» через полминуты.",
-                    "",
-                    f"<i>{esc(now_msk_str())}</i>",
-                ]
-            )
-        self._reply_or_edit(message_id, msg, wol_keyboard(statuses))
+        kb = {"inline_keyboard": [[{"text": "🔌 Статус ПК", "callback_data": "cb:wol"}, {"text": "📊 Дашборд", "callback_data": "cb:status"}]]}
+        send_telegram(self.bot_token, self.chat_id, msg, parse_mode="HTML", reply_markup=kb)
 
-    def _run_check(self, targets: list[str], message_id: int | None) -> None:
-        st = self._snapshot_state()
-        wait_text = (
-            f"⏳ <b>Проверяю через Cheburcheck</b> ({', '.join(f'<code>{esc(t)}</code>' for t in targets)})…\n"
-            f"<i>Обычно занимает 5–30 секунд.</i>"
-        )
-        if message_id is not None:
-            edit_telegram_message(self.bot_token, self.chat_id, message_id, wait_text)
-        else:
-            message_id = send_telegram(self.bot_token, self.chat_id, wait_text, parse_mode="HTML")
-
-        results: list[tuple[str, bool | None, float | None, CheburcheckResult]] = []
-        for target in targets:
-            ping_ok: bool | None = None
-            rtt: float | None = None
-            if target in self.cfg.candidates:
-                ping_ok, rtt = ping_ipv4(self.cfg.peer_wan_ip, source_ip=target, count=2, timeout=2)
-            cc = query_cheburcheck(self.cfg, target, self.chebur_token)
-            results.append((target, ping_ok, rtt, cc))
-
-        text = render_check_view(self.cfg, st.active_ip, results, bool(self.chebur_token))
-        kb = self._dash_kb("check")
-        if message_id is not None:
-            edit_telegram_message(self.bot_token, self.chat_id, message_id, text, reply_markup=kb)
-        else:
-            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
-
-    def _run_switch(self, target_ip: str, message_id: int | None) -> None:
-        if target_ip not in self.cfg.candidates:
-            msg = f"❌ IP <code>{esc(target_ip)}</code> не в списке кандидатов: {', '.join(f'<code>{esc(c)}</code>' for c in self.cfg.candidates)}"
-            self._reply_or_edit(message_id, msg, self._dash_kb("status"))
+    def _run_wol_wake(self, targets: list[WolTarget], message_id: int | None) -> None:
+        if not targets:
+            text, kb = self._build_wol(note="ℹ️ Все ПК уже онлайн.")
+            self._reply_or_edit(message_id, text, kb)
             return
 
-        with self.state_lock:
-            old_ip = self.state.active_ip
-            if old_ip == target_ip:
-                msg = f"ℹ️ IP <code>{esc(target_ip)}</code> уже активен."
+        sent_labels: list[str] = []
+        failed_labels: list[str] = []
+        to_watch: list[WolTarget] = []
+
+        statuses_before = self._collect_wol_statuses()
+        online_map = {t.id: online for t, online, _ in statuses_before}
+
+        for target in targets:
+            try:
+                send_wol_packet(target, source_ip=self.cfg.tunnel_local_ip, repeat=3)
+                log(f"Telegram WoL sent to {target.label} ({target.mac} via {target.broadcast_ip}:{target.port})")
+                sent_labels.append(target.label)
+                if not online_map.get(target.id, False):
+                    with self._bot_lock:
+                        if target.id not in self._waking_targets:
+                            self._waking_targets.add(target.id)
+                            to_watch.append(target)
+            except Exception as exc:
+                err = redact_secrets(str(exc), self.bot_token, self.chebur_token)
+                log(f"ERROR sending WoL to {target.label}: {err}")
+                failed_labels.append(f"{target.label} ({err})")
+
+        note_parts: list[str] = []
+        if sent_labels:
+            names = ", ".join(f"<b>{esc(n)}</b>" for n in sent_labels)
+            if to_watch:
+                note_parts.append(f"⚡ WoL отправлен: {names}. Сообщу, как только поднимется — можно сразу жать дальше!")
+            else:
+                note_parts.append(f"⚡ WoL отправлен: {names}.")
+        if failed_labels:
+            note_parts.append(f"❌ Ошибка: <code>{esc('; '.join(failed_labels))}</code>")
+
+        waking = self._snapshot_waking()
+        text = render_wol_view(statuses_before, waking_ids=waking, note="\n".join(note_parts))
+        kb = wol_keyboard(statuses_before, waking_ids=waking)
+        self._reply_or_edit(message_id, text, kb)
+
+        for target in to_watch:
+            self._spawn(f"wol-watch-{target.id}", self._watch_wol_boot, target)
+
+    def _run_check(self, targets: list[str], message_id: int | None) -> None:
+        with self._bot_lock:
+            if self._check_running:
+                send_telegram(self.bot_token, self.chat_id, "⏳ Проверка Cheburcheck уже выполняется, подожди пару секунд.", parse_mode="HTML")
+                return
+            self._check_running = True
+        try:
+            st = self._snapshot_state()
+            wait_text = (
+                f"⏳ <b>Проверяю через Cheburcheck</b> ({', '.join(f'<code>{esc(t)}</code>' for t in targets)})…\n"
+                f"<i>Обычно занимает 5–20 секунд. Бот остаётся отзывчивым.</i>"
+            )
+            if message_id is not None:
+                edit_telegram_message(self.bot_token, self.chat_id, message_id, wait_text)
+            else:
+                message_id = send_telegram(self.bot_token, self.chat_id, wait_text, parse_mode="HTML")
+
+            results: list[tuple[str, bool | None, float | None, CheburcheckResult]] = []
+            for target in targets:
+                ping_ok: bool | None = None
+                rtt: float | None = None
+                if target in self.cfg.candidates:
+                    ping_ok, rtt = ping_ipv4(self.cfg.peer_wan_ip, source_ip=target, count=2, timeout=2)
+                cc = query_cheburcheck(self.cfg, target, self.chebur_token)
+                results.append((target, ping_ok, rtt, cc))
+
+            text = render_check_view(self.cfg, st.active_ip, results, bool(self.chebur_token))
+            kb = self._dash_kb("check")
+            self._reply_or_edit(message_id, text, kb)
+        finally:
+            with self._bot_lock:
+                self._check_running = False
+
+    def _run_switch(self, target_ip: str, message_id: int | None) -> None:
+        with self._bot_lock:
+            if self._switch_running:
+                send_telegram(self.bot_token, self.chat_id, "⏳ Переключение IP уже выполняется.", parse_mode="HTML")
+                return
+            self._switch_running = True
+        try:
+            if target_ip not in self.cfg.candidates:
+                msg = f"❌ IP <code>{esc(target_ip)}</code> не в списке кандидатов: {', '.join(f'<code>{esc(c)}</code>' for c in self.cfg.candidates)}"
                 self._reply_or_edit(message_id, msg, self._dash_kb("status"))
                 return
 
-        progress = f"⏳ Переключаю активный IPv4: <code>{esc(old_ip)}</code> → <code>{esc(target_ip)}</code>…"
-        if message_id is not None:
-            edit_telegram_message(self.bot_token, self.chat_id, message_id, progress)
-        else:
-            message_id = send_telegram(self.bot_token, self.chat_id, progress, parse_mode="HTML")
-
-        try:
             with self.state_lock:
                 old_ip = self.state.active_ip
-                apply_active_ip(self.cfg, target_ip, reset_peer_endpoint=True)
-                self.state.active_ip = target_ip
-                self.state.last_switch_ts = time.time()
-                self.state.last_alert_ts = self.state.last_switch_ts
-                self.state.last_alert_kind = "manual_switch"
-                save_state(self.cfg, self.state)
-        except Exception as exc:
-            err = redact_secrets(str(exc), self.bot_token, self.chebur_token)
-            self._reply_or_edit(message_id, f"❌ Ошибка переключения: <code>{esc(err)}</code>", self._dash_kb("status"))
-            return
+                if old_ip == target_ip:
+                    msg = f"ℹ️ IP <code>{esc(target_ip)}</code> уже активен."
+                    self._reply_or_edit(message_id, msg, self._dash_kb("status"))
+                    return
 
-        log(f"Manual Telegram IPv4 switch: {old_ip} -> {target_ip}")
-        recovered, rec_rtt = wait_for_recovery(self.cfg)
-        rec_text = (
-            f"🟢 восстановлен (<code>{rec_rtt:.1f} ms</code>)"
-            if (recovered and rec_rtt is not None)
-            else ("🟢 восстановлен" if recovered else "🟡 пока не отвечает (ждёт handshake)")
-        )
-        msg = "\n".join(
-            [
-                "🔀 <b>Ручное переключение IPv4 выполнено</b>",
-                f"Старый IP: <code>{esc(old_ip)}</code>",
-                f"Новый IP: <code>{esc(target_ip)}</code>",
-                f"Туннель {esc(self.cfg.interface)}: {rec_text}",
-                "",
-                f"<i>Выполнено: {esc(now_msk_str())}</i>",
-            ]
-        )
-        self._reply_or_edit(message_id, msg, self._dash_kb("status"))
+            progress = f"⏳ Переключаю активный IPv4: <code>{esc(old_ip)}</code> → <code>{esc(target_ip)}</code>…"
+            if message_id is not None:
+                edit_telegram_message(self.bot_token, self.chat_id, message_id, progress)
+            else:
+                message_id = send_telegram(self.bot_token, self.chat_id, progress, parse_mode="HTML")
+
+            try:
+                with self.state_lock:
+                    old_ip = self.state.active_ip
+                    apply_active_ip(self.cfg, target_ip, reset_peer_endpoint=True)
+                    self.state.active_ip = target_ip
+                    self.state.last_switch_ts = time.time()
+                    self.state.last_alert_ts = self.state.last_switch_ts
+                    self.state.last_alert_kind = "manual_switch"
+                    save_state(self.cfg, self.state)
+            except Exception as exc:
+                err = redact_secrets(str(exc), self.bot_token, self.chebur_token)
+                self._reply_or_edit(message_id, f"❌ Ошибка переключения: <code>{esc(err)}</code>", self._dash_kb("status"))
+                return
+
+            log(f"Manual Telegram IPv4 switch: {old_ip} -> {target_ip}")
+            recovered, rec_rtt = wait_for_recovery(self.cfg)
+            rec_text = (
+                f"🟢 восстановлен (<code>{rec_rtt:.1f} ms</code>)"
+                if (recovered and rec_rtt is not None)
+                else ("🟢 восстановлен" if recovered else "🟡 пока не отвечает (ждёт handshake)")
+            )
+            msg = "\n".join(
+                [
+                    "🔀 <b>Ручное переключение IPv4 выполнено</b>",
+                    f"Старый IP: <code>{esc(old_ip)}</code>",
+                    f"Новый IP: <code>{esc(target_ip)}</code>",
+                    f"Туннель {esc(self.cfg.interface)}: {rec_text}",
+                    "",
+                    f"<i>Выполнено: {esc(now_msk_str())}</i>",
+                ]
+            )
+            self._reply_or_edit(message_id, msg, self._dash_kb("status"))
+        finally:
+            with self._bot_lock:
+                self._switch_running = False
 
     def _reply_or_edit(self, message_id: int | None, text: str, reply_markup: dict[str, Any] | None = None) -> None:
         if message_id is not None:
@@ -1948,26 +1990,41 @@ class TelegramBotPoller:
 
     def _handle_command(self, cmd: str, args: list[str]) -> None:
         if cmd in ("/start", "/status", "/dash"):
-            text, kb = self._build_status()
-            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+            self._spawn("cmd-status", lambda: self._reply_or_edit(None, *self._build_status()))
         elif cmd == "/vpn":
-            text, kb = self._build_vpn()
-            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+            self._spawn("cmd-vpn", lambda: self._reply_or_edit(None, *self._build_vpn()))
         elif cmd == "/server":
-            text, kb = self._build_server()
-            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+            self._spawn("cmd-server", lambda: self._reply_or_edit(None, *self._build_server()))
         elif cmd == "/ping":
-            text, kb = self._build_ping()
-            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+            self._spawn("cmd-ping", lambda: self._reply_or_edit(None, *self._build_ping()))
         elif cmd == "/wol":
             if not self.cfg.wol_targets:
                 send_telegram(self.bot_token, self.chat_id, "🔌 Wake-on-LAN не настроен.", parse_mode="HTML")
                 return
             if args:
-                self._run_wol_wake(args[0], None)
+                if len(args) == 1 and args[0].strip().lower() in ("all", "все"):
+                    self._spawn("cmd-wol-all", self._run_wol_wake, list(self.cfg.wol_targets), None)
+                    return
+                resolved: list[WolTarget] = []
+                unknown: list[str] = []
+                for arg in args:
+                    t = find_wol_target(self.cfg, arg)
+                    if t is None:
+                        unknown.append(arg)
+                    elif t not in resolved:
+                        resolved.append(t)
+                if unknown:
+                    ids = ", ".join(f"<code>{esc(t.id)}</code>" for t in self.cfg.wol_targets)
+                    send_telegram(
+                        self.bot_token,
+                        self.chat_id,
+                        f"❌ Неизвестный ПК: {', '.join(f'<code>{esc(u)}</code>' for u in unknown)}. Доступны: {ids}, <code>all</code>",
+                        parse_mode="HTML",
+                    )
+                    return
+                self._spawn("cmd-wol", self._run_wol_wake, resolved, None)
             else:
-                text, kb = self._build_wol()
-                send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+                self._spawn("cmd-wol-menu", lambda: self._reply_or_edit(None, *self._build_wol()))
         elif cmd == "/check":
             if args:
                 target = args[0].strip()
@@ -1979,12 +2036,12 @@ class TelegramBotPoller:
                         parse_mode="HTML",
                     )
                     return
-                self._run_check([target], None)
+                self._spawn("cmd-check", self._run_check, [target], None)
             else:
-                self._run_check(list(self.cfg.candidates), None)
+                self._spawn("cmd-check", self._run_check, list(self.cfg.candidates), None)
         elif cmd == "/switch":
             if args:
-                self._run_switch(args[0].strip(), None)
+                self._spawn("cmd-switch", self._run_switch, args[0].strip(), None)
             else:
                 st = self._snapshot_state()
                 text = f"🔀 <b>Переключение активного IPv4</b>\nТекущий: <code>{esc(st.active_ip)}</code>\nВыбери новый адрес:"
@@ -2018,31 +2075,39 @@ class TelegramBotPoller:
             return
         if data == "cb:status":
             answer_callback_query(self.bot_token, cb_id, "Обновляю дашборд…")
-            text, kb = self._build_status()
-            self._reply_or_edit(message_id, text, kb)
+            self._spawn("cb-status", lambda: self._reply_or_edit(message_id, *self._build_status()))
         elif data == "cb:vpn":
             answer_callback_query(self.bot_token, cb_id, "Собираю метрики VPN…")
-            text, kb = self._build_vpn()
-            self._reply_or_edit(message_id, text, kb)
+            self._spawn("cb-vpn", lambda: self._reply_or_edit(message_id, *self._build_vpn()))
         elif data == "cb:server":
             answer_callback_query(self.bot_token, cb_id, "Собираю метрики сервера…")
-            text, kb = self._build_server()
-            self._reply_or_edit(message_id, text, kb)
+            self._spawn("cb-server", lambda: self._reply_or_edit(message_id, *self._build_server()))
         elif data == "cb:ping":
             answer_callback_query(self.bot_token, cb_id, "Пингую…")
-            text, kb = self._build_ping()
-            self._reply_or_edit(message_id, text, kb)
+            self._spawn("cb-ping", lambda: self._reply_or_edit(message_id, *self._build_ping()))
         elif data == "cb:wol":
             answer_callback_query(self.bot_token, cb_id, "Проверяю статус ПК…")
-            text, kb = self._build_wol()
-            self._reply_or_edit(message_id, text, kb)
+            self._spawn("cb-wol", lambda: self._reply_or_edit(message_id, *self._build_wol()))
+        elif data == "cb:wol_wake_all":
+            answer_callback_query(self.bot_token, cb_id, "Отправляю WoL на все выключенные ПК…")
+
+            def _wake_all_offline() -> None:
+                statuses = self._collect_wol_statuses()
+                offline = [t for t, online, _ in statuses if not online]
+                self._run_wol_wake(offline, message_id)
+
+            self._spawn("cb-wol-all", _wake_all_offline)
         elif data.startswith("cb:wol_wake:"):
             target_id = data[len("cb:wol_wake:") :]
-            answer_callback_query(self.bot_token, cb_id, "Отправляю Wake-on-LAN…")
-            self._run_wol_wake(target_id, message_id)
+            target = find_wol_target(self.cfg, target_id)
+            if target is None:
+                answer_callback_query(self.bot_token, cb_id, "ПК не найден")
+                return
+            answer_callback_query(self.bot_token, cb_id, f"Отправляю WoL на {target.label}…")
+            self._spawn(f"cb-wol-{target.id}", self._run_wol_wake, [target], message_id)
         elif data == "cb:check":
             answer_callback_query(self.bot_token, cb_id, "Запускаю Cheburcheck…")
-            self._run_check(list(self.cfg.candidates), message_id)
+            self._spawn("cb-check", self._run_check, list(self.cfg.candidates), message_id)
         elif data == "cb:switch_menu":
             answer_callback_query(self.bot_token, cb_id)
             st = self._snapshot_state()
@@ -2051,7 +2116,7 @@ class TelegramBotPoller:
         elif data.startswith("cb:switch_do:"):
             target_ip = data[len("cb:switch_do:") :]
             answer_callback_query(self.bot_token, cb_id, f"Переключаю на {target_ip}…")
-            self._run_switch(target_ip, message_id)
+            self._spawn("cb-switch", self._run_switch, target_ip, message_id)
         else:
             answer_callback_query(self.bot_token, cb_id)
 

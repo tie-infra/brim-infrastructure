@@ -320,15 +320,17 @@ class AwgFailoverTests(unittest.TestCase):
         self.assertIn("cb:wol", dash_cbs)
 
         statuses = [(brim, True, 45.6), (waifu, False, None)]
-        wol_html = af.render_wol_view(statuses)
+        wol_html = af.render_wol_view(statuses, waking_ids={"waifu"}, note="⚡ WoL отправлен")
         self.assertIn("BrimPC-2", wol_html)
         self.assertIn("45.6 ms", wol_html)
         self.assertIn("WAIFU", wol_html)
-        self.assertIn("выключен", wol_html)
-        wkb = af.wol_keyboard(statuses)
+        self.assertIn("жду загрузки", wol_html)
+        self.assertIn("⚡ WoL отправлен", wol_html)
+        wkb = af.wol_keyboard(statuses, waking_ids={"waifu"})
         wcbs = [btn["callback_data"] for row in wkb["inline_keyboard"] for btn in row]
         self.assertIn("cb:wol_wake:brim", wcbs)
         self.assertIn("cb:wol_wake:waifu", wcbs)
+        self.assertIn("cb:wol_wake_all", wcbs)
 
 
 if __name__ == "__main__":

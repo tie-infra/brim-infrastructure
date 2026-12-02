@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
+import html
 import http.client
 import json
 import os
@@ -14,6 +16,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +28,17 @@ from typing import Any
 
 BLOCKED_VERDICTS = frozenset({"tspu_block", "cdn_block", "sni_block", "dns_spoofing"})
 OK_VERDICTS = frozenset({"ok", "whitelist"})
+MSK_TZ = datetime.timezone(datetime.timedelta(hours=3))
+CHECK_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,126}$")
+
+
+@dataclass(frozen=True)
+class ExtraTunnel:
+    interface: str
+    label: str
+    peer_public_key: str
+    tunnel_local_ip: str
+    tunnel_peer_ip: str
 
 
 @dataclass(frozen=True)
@@ -56,6 +70,8 @@ class Config:
     telegram_bot_token_cred: str | None
     telegram_chat_id_cred: str | None
     cheburcheck_api_token_cred: str | None
+    extra_tunnels: tuple[ExtraTunnel, ...] = ()
+    telegram_bot_commands: bool = True
 
 
 @dataclass(frozen=True)
@@ -69,6 +85,8 @@ class CheburcheckResult:
     probe_uncertain: int
     verdicts_summary: str
     error: str | None = None
+    geo_summary: str = ""
+    provider_details: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +95,45 @@ class ProbeReport:
     broom_ping_ok: bool
     broom_rtt_ms: float | None
     cheburcheck: CheburcheckResult
+
+
+@dataclass(frozen=True)
+class TunnelSnapshot:
+    interface: str
+    label: str
+    healthy: bool
+    rtt_ms: float | None
+    handshake_age_sec: float | None
+    endpoint: str | None
+    rx_bytes: int | None
+    tx_bytes: int | None
+    rx_bps: float | None = None
+    tx_bps: float | None = None
+
+
+@dataclass(frozen=True)
+class SystemMetrics:
+    hostname: str
+    kernel: str
+    uptime_sec: float
+    load1: float
+    load5: float
+    load15: float
+    cpu_count: int
+    cpu_percent: float | None
+    mem_used_bytes: int
+    mem_total_bytes: int
+    swap_used_bytes: int
+    swap_total_bytes: int
+    disk_used_bytes: int
+    disk_total_bytes: int
+    wan_interface: str
+    wan_rx_bytes: int | None
+    wan_tx_bytes: int | None
+    wan_rx_bps: float | None
+    wan_tx_bps: float | None
+    conntrack_count: int | None
+    conntrack_max: int | None
 
 
 @dataclass
@@ -92,6 +149,16 @@ def load_config(path: Path) -> Config:
     candidates = tuple(raw["candidates"])
     if not candidates:
         raise ValueError("candidates must be non-empty")
+    extra_tunnels = tuple(
+        ExtraTunnel(
+            interface=str(t["interface"]),
+            label=str(t.get("label") or t["interface"]),
+            peer_public_key=str(t["peerPublicKey"]),
+            tunnel_local_ip=str(t["tunnelLocalIp"]),
+            tunnel_peer_ip=str(t["tunnelPeerIp"]),
+        )
+        for t in raw.get("extraTunnels", [])
+    )
     return Config(
         interface=raw["interface"],
         wan_interface=raw["wanInterface"],
@@ -120,6 +187,8 @@ def load_config(path: Path) -> Config:
         telegram_bot_token_cred=raw.get("telegramBotTokenCredential"),
         telegram_chat_id_cred=raw.get("telegramChatIdCredential"),
         cheburcheck_api_token_cred=raw.get("cheburcheckApiTokenCredential"),
+        extra_tunnels=extra_tunnels,
+        telegram_bot_commands=bool(raw.get("telegramBotCommands", True)),
     )
 
 
@@ -400,14 +469,23 @@ def _https_connect_prefer_ipv6(host: str, port: int, timeout: int) -> http.clien
     raise OSError(f"Could not connect to {host}:{port}: {last_exc}")
 
 
-def parse_cheburcheck_sse_lines(lines: list[str]) -> tuple[int, int, int, str]:
-    """Parse Cheburcheck /api/v1/probe/<id> SSE stream lines into (ok, blocked, uncertain, summary)."""
+def redact_secrets(text: str, *secrets: str | None) -> str:
+    out = text
+    for sec in secrets:
+        if sec:
+            out = out.replace(sec, "<redacted>")
+    return out
+
+
+def parse_cheburcheck_sse_details(lines: list[str]) -> tuple[int, int, int, str, tuple[str, ...]]:
+    """Parse Cheburcheck /api/v1/probe/<id> SSE lines into (ok, blocked, uncertain, summary, details)."""
     event_name: str | None = None
     data_lines: list[str] = []
     ok_count = 0
     blocked_count = 0
     uncertain_count = 0
-    details: list[str] = []
+    non_ok_details: list[str] = []
+    all_details: list[str] = []
 
     def flush() -> bool:
         nonlocal event_name, data_lines, ok_count, blocked_count, uncertain_count
@@ -427,15 +505,19 @@ def parse_cheburcheck_sse_lines(lines: list[str]) -> tuple[int, int, int, str]:
             return False
         verdicts = set(payload.get("verdicts") or [])
         provider = payload.get("provider") or payload.get("region") or f"probe#{payload.get('probe_id', '?')}"
+        verdict_str = ",".join(sorted(verdicts)) if verdicts else "unknown"
         if verdicts & BLOCKED_VERDICTS:
             blocked_count += 1
-            details.append(f"{provider}:{','.join(sorted(verdicts))}")
+            non_ok_details.append(f"{provider}:{verdict_str}")
+            all_details.append(f"🔴 {provider}: {verdict_str}")
         elif verdicts & OK_VERDICTS:
             ok_count += 1
+            all_details.append(f"🟢 {provider}: {verdict_str}")
         else:
             uncertain_count += 1
             if verdicts:
-                details.append(f"{provider}:{','.join(sorted(verdicts))}")
+                non_ok_details.append(f"{provider}:{verdict_str}")
+            all_details.append(f"🟡 {provider}: {verdict_str}")
         return False
 
     for raw_line in lines:
@@ -454,9 +536,15 @@ def parse_cheburcheck_sse_lines(lines: list[str]) -> tuple[int, int, int, str]:
         flush()
 
     summary = f"probes ok={ok_count}, blocked={blocked_count}, uncertain={uncertain_count}"
-    if details:
-        summary += f" ({'; '.join(details[:4])})"
-    return ok_count, blocked_count, uncertain_count, summary
+    if non_ok_details:
+        summary += f" ({'; '.join(non_ok_details[:4])})"
+    return ok_count, blocked_count, uncertain_count, summary, tuple(all_details)
+
+
+def parse_cheburcheck_sse_lines(lines: list[str]) -> tuple[int, int, int, str]:
+    """Parse Cheburcheck /api/v1/probe/<id> SSE stream lines into (ok, blocked, uncertain, summary)."""
+    ok_c, blk_c, unc_c, summary, _ = parse_cheburcheck_sse_details(lines)
+    return ok_c, blk_c, unc_c, summary
 
 
 def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> CheburcheckResult:
@@ -464,7 +552,7 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
     host = parsed.hostname or "cheburcheck.ru"
     port = parsed.port or 443
     base_path = parsed.path.rstrip("/")
-    headers = {"User-Agent": "awg-failover/0.1", "Accept": "application/json"}
+    headers = {"User-Agent": "awg-failover/0.2", "Accept": "application/json"}
 
     try:
         conn = _https_connect_prefer_ipv6(host, port, timeout=10)
@@ -498,14 +586,19 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
             probe_blocked=0,
             probe_uncertain=0,
             verdicts_summary="unavailable",
-            error=str(exc),
+            error=redact_secrets(str(exc), api_token),
         )
 
     list_blocked = bool(check_data.get("blocked", False))
     check_id = check_data.get("id")
+    geo = check_data.get("geo") if isinstance(check_data.get("geo"), dict) else {}
+    geo_parts = [p for p in (geo.get("country_code"), geo.get("asn"), geo.get("organisation")) if p]
+    geo_summary = " · ".join(str(p) for p in geo_parts)
+
     ok_c = 0
     blocked_c = 0
     uncertain_c = 0
+    provider_details: tuple[str, ...] = ()
     summary = f"list_blocked={list_blocked}"
 
     if api_token and isinstance(check_id, str) and check_id:
@@ -514,7 +607,7 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
             try:
                 probe_path = f"{base_path}/probe/{urllib.parse.quote(check_id, safe='')}"
                 probe_headers = {
-                    "User-Agent": "awg-failover/0.1",
+                    "User-Agent": "awg-failover/0.2",
                     "Accept": "text/event-stream",
                     "Authorization": f"Bearer {api_token}",
                 }
@@ -540,14 +633,16 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
                                 if d_extra.strip() == "":
                                     break
                             break
-                    ok_c, blocked_c, uncertain_c, probe_sum = parse_cheburcheck_sse_lines(sse_lines)
+                    ok_c, blocked_c, uncertain_c, probe_sum, provider_details = parse_cheburcheck_sse_details(
+                        sse_lines
+                    )
                     summary = f"list_blocked={list_blocked}; {probe_sum}"
                 else:
                     summary = f"list_blocked={list_blocked}; probe HTTP {resp.status}"
             finally:
                 conn.close()
         except Exception as exc:
-            summary = f"list_blocked={list_blocked}; probe error: {exc}"
+            summary = f"list_blocked={list_blocked}; probe error: {redact_secrets(str(exc), api_token)}"
 
     probes_say_blocked = (blocked_c > 0) and (blocked_c >= ok_c)
     return CheburcheckResult(
@@ -559,6 +654,8 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
         probe_blocked=blocked_c,
         probe_uncertain=uncertain_c,
         verdicts_summary=summary,
+        geo_summary=geo_summary,
+        provider_details=provider_details,
     )
 
 
@@ -604,40 +701,729 @@ def decide_failover(
     )
 
 
-def send_telegram(bot_token: str | None, chat_id: str | None, text: str) -> bool:
-    if not bot_token or not chat_id:
-        log("Telegram notification skipped (credentials not configured)")
-        return False
-    payload = json.dumps(
-        {
-            "chat_id": chat_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-    ).encode("utf-8")
+# ---------------------------------------------------------------------------
+# Telegram Bot API helpers
+# ---------------------------------------------------------------------------
+
+BOT_COMMANDS = [
+    {"command": "status", "description": "📊 Главный дашборд (VPN + сервер)"},
+    {"command": "vpn", "description": "🌐 Туннели, скорость и маршрутизация"},
+    {"command": "server", "description": "🖥 CPU, RAM, диск, сеть и conntrack"},
+    {"command": "ping", "description": "📡 Проверка пингов до broom, brim и WAN"},
+    {"command": "check", "description": "🛡 Проверка IP через Cheburcheck"},
+    {"command": "switch", "description": "🔀 Ручное переключение IPv4"},
+    {"command": "help", "description": "❓ Список команд"},
+]
+
+
+def telegram_api_call(
+    bot_token: str | None,
+    method: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = 15,
+    quiet_not_modified: bool = False,
+) -> dict[str, Any] | None:
+    if not bot_token:
+        return None
+    body_bytes = json.dumps(payload or {}).encode("utf-8")
     try:
-        conn = _https_connect_prefer_ipv6("api.telegram.org", 443, timeout=15)
+        conn = _https_connect_prefer_ipv6("api.telegram.org", 443, timeout=timeout)
         try:
             conn.request(
                 "POST",
-                f"/bot{bot_token}/sendMessage",
-                body=payload,
-                headers={"Content-Type": "application/json", "User-Agent": "awg-failover/0.1"},
+                f"/bot{bot_token}/{method}",
+                body=body_bytes,
+                headers={"Content-Type": "application/json", "User-Agent": "awg-failover/0.2"},
             )
             resp = conn.getresponse()
-            _ = resp.read()
-            if resp.status == 200:
-                log("Telegram notification delivered")
-                return True
-            log(f"ERROR: Telegram API returned HTTP {resp.status}")
-            return False
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                data = None
+            if resp.status == 200 and isinstance(data, dict) and data.get("ok"):
+                return data
+            desc = data.get("description", "") if isinstance(data, dict) else ""
+            if quiet_not_modified and "message is not modified" in desc.lower():
+                return {"ok": True, "not_modified": True}
+            log(f"ERROR: Telegram {method} returned HTTP {resp.status}: {redact_secrets(desc, bot_token)}")
+            return None
         finally:
             conn.close()
     except Exception as exc:
-        # Never expose bot_token in error logs.
-        safe_err = str(exc).replace(bot_token, "<redacted>")
-        log(f"ERROR: Telegram delivery failed: {safe_err}")
+        log(f"ERROR: Telegram {method} failed: {redact_secrets(str(exc), bot_token)}")
+        return None
+
+
+def send_telegram(
+    bot_token: str | None,
+    chat_id: str | None,
+    text: str,
+    parse_mode: str | None = None,
+    reply_markup: dict[str, Any] | None = None,
+) -> int | None:
+    if not bot_token or not chat_id:
+        log("Telegram notification skipped (credentials not configured)")
+        return None
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    res = telegram_api_call(bot_token, "sendMessage", payload, timeout=15)
+    if res and res.get("ok"):
+        result = res.get("result")
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            return result["message_id"]
+        return 1
+    return None
+
+
+def edit_telegram_message(
+    bot_token: str | None,
+    chat_id: str | None,
+    message_id: int,
+    text: str,
+    parse_mode: str | None = "HTML",
+    reply_markup: dict[str, Any] | None = None,
+) -> bool:
+    if not bot_token or not chat_id:
         return False
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    res = telegram_api_call(bot_token, "editMessageText", payload, timeout=15, quiet_not_modified=True)
+    return bool(res and res.get("ok"))
+
+
+def answer_callback_query(bot_token: str | None, callback_query_id: str, text: str | None = None) -> None:
+    if not bot_token or not callback_query_id:
+        return
+    payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+    telegram_api_call(bot_token, "answerCallbackQuery", payload, timeout=10)
+
+
+def register_bot_commands(bot_token: str | None) -> bool:
+    if not bot_token:
+        return False
+    res = telegram_api_call(bot_token, "setMyCommands", {"commands": BOT_COMMANDS}, timeout=15)
+    return bool(res and res.get("ok"))
+
+
+# ---------------------------------------------------------------------------
+# Formatting & non-secret telemetry collectors
+# ---------------------------------------------------------------------------
+
+
+def esc(val: Any) -> str:
+    return html.escape(str(val), quote=False)
+
+
+def format_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None or num_bytes < 0:
+        return "—"
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TiB"
+
+
+def format_rate(bytes_per_sec: float | None) -> str:
+    if bytes_per_sec is None or bytes_per_sec < 0:
+        return "—"
+    bits_per_sec = bytes_per_sec * 8.0
+    if bits_per_sec >= 1_000_000_000:
+        return f"{bits_per_sec / 1_000_000_000:.2f} Gbps"
+    if bits_per_sec >= 1_000_000:
+        return f"{bits_per_sec / 1_000_000:.1f} Mbps"
+    if bits_per_sec >= 1_000:
+        return f"{bits_per_sec / 1_000:.0f} Kbps"
+    return f"{bits_per_sec:.0f} bps"
+
+
+def format_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    if minutes > 0:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def format_bar(pct: float | None, width: int = 10) -> str:
+    if pct is None:
+        return "░" * width + "   —%"
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round((clamped / 100.0) * width))
+    return f"{'█' * filled}{'░' * (width - filled)} {clamped:3.0f}%"
+
+
+def now_msk_str() -> str:
+    return datetime.datetime.now(MSK_TZ).strftime("%H:%M:%S МСК")
+
+
+def parse_awg_endpoints(awg_output: str, peer_public_key: str) -> str | None:
+    for line in awg_output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == peer_public_key:
+            return None if parts[1] == "(none)" else parts[1]
+    return None
+
+
+def parse_awg_transfer(awg_output: str, peer_public_key: str) -> tuple[int, int] | None:
+    for line in awg_output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 3 and parts[0] == peer_public_key:
+            try:
+                return int(parts[1]), int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def get_awg_peer_details(interface: str, peer_public_key: str) -> tuple[float | None, str | None, int | None, int | None]:
+    """Read non-secret peer metrics via `awg show` subcommands (never reads keys)."""
+    hs_age: float | None = None
+    endpoint: str | None = None
+    rx_bytes: int | None = None
+    tx_bytes: int | None = None
+
+    res_hs = run_cmd(["awg", "show", interface, "latest-handshakes"], timeout=5)
+    if res_hs.returncode == 0:
+        ts = parse_latest_handshake(res_hs.stdout, peer_public_key)
+        if ts is not None:
+            hs_age = max(0.0, time.time() - ts)
+
+    res_ep = run_cmd(["awg", "show", interface, "endpoints"], timeout=5)
+    if res_ep.returncode == 0:
+        endpoint = parse_awg_endpoints(res_ep.stdout, peer_public_key)
+
+    res_tr = run_cmd(["awg", "show", interface, "transfer"], timeout=5)
+    if res_tr.returncode == 0:
+        tr = parse_awg_transfer(res_tr.stdout, peer_public_key)
+        if tr is not None:
+            rx_bytes, tx_bytes = tr
+
+    return hs_age, endpoint, rx_bytes, tx_bytes
+
+
+def parse_proc_stat_cpu(text: str) -> tuple[int, int] | None:
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            try:
+                nums = [int(x) for x in parts]
+            except ValueError:
+                return None
+            if len(nums) < 4:
+                return None
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            return sum(nums), idle
+    return None
+
+
+def parse_proc_meminfo(text: str) -> tuple[int, int, int, int]:
+    vals: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens:
+            continue
+        try:
+            vals[k.strip()] = int(tokens[0]) * 1024
+        except ValueError:
+            continue
+    mem_total = vals.get("MemTotal", 0)
+    mem_avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+    mem_used = max(0, mem_total - mem_avail)
+    swap_total = vals.get("SwapTotal", 0)
+    swap_free = vals.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    return mem_used, mem_total, swap_used, swap_total
+
+
+def parse_proc_net_dev(text: str, interface: str) -> tuple[int, int] | None:
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        iface_part, stats_part = line.split(":", 1)
+        if iface_part.strip() != interface:
+            continue
+        fields = stats_part.split()
+        if len(fields) >= 9:
+            try:
+                return int(fields[0]), int(fields[8])
+            except ValueError:
+                return None
+    return None
+
+
+def _read_text_safe(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def collect_tunnel_snapshot(
+    interface: str,
+    label: str,
+    peer_public_key: str,
+    tunnel_local_ip: str,
+    tunnel_peer_ip: str,
+    sample_rate_sec: float = 0.0,
+) -> TunnelSnapshot:
+    hs_age, endpoint, rx1, tx1 = get_awg_peer_details(interface, peer_public_key)
+    t1 = time.monotonic()
+    ping_ok, rtt = ping_ipv4(tunnel_peer_ip, source_ip=tunnel_local_ip, count=2, timeout=2)
+
+    rx_bps: float | None = None
+    tx_bps: float | None = None
+    rx_final, tx_final = rx1, tx1
+    if sample_rate_sec > 0.0 and rx1 is not None and tx1 is not None:
+        elapsed_so_far = time.monotonic() - t1
+        if elapsed_so_far < sample_rate_sec:
+            time.sleep(sample_rate_sec - elapsed_so_far)
+        dt = time.monotonic() - t1
+        res_tr2 = run_cmd(["awg", "show", interface, "transfer"], timeout=5)
+        if res_tr2.returncode == 0 and dt > 0.05:
+            tr2 = parse_awg_transfer(res_tr2.stdout, peer_public_key)
+            if tr2 is not None:
+                rx_final, tx_final = tr2
+                rx_bps = max(0.0, (tr2[0] - rx1) / dt)
+                tx_bps = max(0.0, (tr2[1] - tx1) / dt)
+
+    return TunnelSnapshot(
+        interface=interface,
+        label=label,
+        healthy=ping_ok,
+        rtt_ms=rtt,
+        handshake_age_sec=hs_age,
+        endpoint=endpoint,
+        rx_bytes=rx_final,
+        tx_bytes=tx_final,
+        rx_bps=rx_bps,
+        tx_bps=tx_bps,
+    )
+
+
+def collect_all_tunnels(cfg: Config, sample_rate_sec: float = 0.0) -> list[TunnelSnapshot]:
+    snaps = [
+        collect_tunnel_snapshot(
+            interface=cfg.interface,
+            label=f"Дом ({cfg.interface})",
+            peer_public_key=cfg.peer_public_key,
+            tunnel_local_ip=cfg.tunnel_local_ip,
+            tunnel_peer_ip=cfg.tunnel_peer_ip,
+            sample_rate_sec=sample_rate_sec,
+        )
+    ]
+    for extra in cfg.extra_tunnels:
+        snaps.append(
+            collect_tunnel_snapshot(
+                interface=extra.interface,
+                label=f"{extra.label} ({extra.interface})",
+                peer_public_key=extra.peer_public_key,
+                tunnel_local_ip=extra.tunnel_local_ip,
+                tunnel_peer_ip=extra.tunnel_peer_ip,
+                sample_rate_sec=sample_rate_sec,
+            )
+        )
+    return snaps
+
+
+def collect_system_metrics(wan_interface: str, sample_sec: float = 0.4) -> SystemMetrics:
+    cpu1 = parse_proc_stat_cpu(_read_text_safe("/proc/stat"))
+    net1 = parse_proc_net_dev(_read_text_safe("/proc/net/dev"), wan_interface)
+    t1 = time.monotonic()
+    if sample_sec > 0.0:
+        time.sleep(sample_sec)
+    dt = max(0.05, time.monotonic() - t1)
+    cpu2 = parse_proc_stat_cpu(_read_text_safe("/proc/stat"))
+    net2 = parse_proc_net_dev(_read_text_safe("/proc/net/dev"), wan_interface)
+
+    cpu_pct: float | None = None
+    if cpu1 and cpu2 and cpu2[0] > cpu1[0]:
+        total_delta = cpu2[0] - cpu1[0]
+        idle_delta = max(0, cpu2[1] - cpu1[1])
+        cpu_pct = max(0.0, min(100.0, 100.0 * (1.0 - idle_delta / total_delta)))
+
+    wan_rx_bytes = net2[0] if net2 else (net1[0] if net1 else None)
+    wan_tx_bytes = net2[1] if net2 else (net1[1] if net1 else None)
+    wan_rx_bps = max(0.0, (net2[0] - net1[0]) / dt) if (net1 and net2) else None
+    wan_tx_bps = max(0.0, (net2[1] - net1[1]) / dt) if (net1 and net2) else None
+
+    uptime_raw = _read_text_safe("/proc/uptime").split()
+    uptime_sec = float(uptime_raw[0]) if uptime_raw else 0.0
+
+    load_raw = _read_text_safe("/proc/loadavg").split()
+    load1 = float(load_raw[0]) if len(load_raw) >= 1 else 0.0
+    load5 = float(load_raw[1]) if len(load_raw) >= 2 else 0.0
+    load15 = float(load_raw[2]) if len(load_raw) >= 3 else 0.0
+
+    mem_used, mem_total, swap_used, swap_total = parse_proc_meminfo(_read_text_safe("/proc/meminfo"))
+
+    disk_used = 0
+    disk_total = 0
+    try:
+        st = os.statvfs("/")
+        disk_total = st.f_blocks * st.f_frsize
+        disk_used = max(0, disk_total - (st.f_bavail * st.f_frsize))
+    except OSError:
+        pass
+
+    ct_count_raw = _read_text_safe("/proc/sys/net/netfilter/nf_conntrack_count").strip()
+    ct_max_raw = _read_text_safe("/proc/sys/net/netfilter/nf_conntrack_max").strip()
+    ct_count = int(ct_count_raw) if ct_count_raw.isdigit() else None
+    ct_max = int(ct_max_raw) if ct_max_raw.isdigit() else None
+
+    uname = os.uname() if hasattr(os, "uname") else None
+    hostname = uname.nodename if uname else socket.gethostname()
+    kernel = uname.release if uname else "linux"
+
+    return SystemMetrics(
+        hostname=hostname,
+        kernel=kernel,
+        uptime_sec=uptime_sec,
+        load1=load1,
+        load5=load5,
+        load15=load15,
+        cpu_count=os.cpu_count() or 1,
+        cpu_percent=cpu_pct,
+        mem_used_bytes=mem_used,
+        mem_total_bytes=mem_total,
+        swap_used_bytes=swap_used,
+        swap_total_bytes=swap_total,
+        disk_used_bytes=disk_used,
+        disk_total_bytes=disk_total,
+        wan_interface=wan_interface,
+        wan_rx_bytes=wan_rx_bytes,
+        wan_tx_bytes=wan_tx_bytes,
+        wan_rx_bps=wan_rx_bps,
+        wan_tx_bps=wan_tx_bps,
+        conntrack_count=ct_count,
+        conntrack_max=ct_max,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Telegram dashboard views & inline keyboards
+# ---------------------------------------------------------------------------
+
+
+def dashboard_keyboard(active_view: str = "status") -> dict[str, Any]:
+    if active_view == "status":
+        row1 = [
+            {"text": "🔄 Обновить", "callback_data": "cb:status"},
+            {"text": "🌐 VPN", "callback_data": "cb:vpn"},
+            {"text": "🖥 Сервер", "callback_data": "cb:server"},
+        ]
+    elif active_view == "vpn":
+        row1 = [
+            {"text": "🔄 Обновить", "callback_data": "cb:vpn"},
+            {"text": "📊 Дашборд", "callback_data": "cb:status"},
+            {"text": "🖥 Сервер", "callback_data": "cb:server"},
+        ]
+    else:
+        row1 = [
+            {"text": "🔄 Обновить", "callback_data": f"cb:{active_view}"},
+            {"text": "📊 Дашборд", "callback_data": "cb:status"},
+            {"text": "🌐 VPN", "callback_data": "cb:vpn"},
+        ]
+    row2 = [
+        {"text": "📡 Пинги", "callback_data": "cb:ping"},
+        {"text": "🛡 Cheburcheck", "callback_data": "cb:check"},
+        {"text": "🔀 Сменить IP", "callback_data": "cb:switch_menu"},
+    ]
+    return {"inline_keyboard": [row1, row2]}
+
+
+def switch_menu_keyboard(cfg: Config, active_ip: str) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    for ip in cfg.candidates:
+        if ip == active_ip:
+            rows.append([{"text": f"✓ {ip} (активный)", "callback_data": "cb:noop"}])
+        else:
+            rows.append([{"text": f"🔀 Переключить на {ip}", "callback_data": f"cb:switch_do:{ip}"}])
+    rows.append([{"text": "⬅️ Назад к дашборду", "callback_data": "cb:status"}])
+    return {"inline_keyboard": rows}
+
+
+def render_status_dashboard(
+    cfg: Config,
+    state: FailoverState,
+    tunnels: list[TunnelSnapshot],
+    metrics: SystemMetrics,
+    routing_synced: bool,
+    has_chebur_token: bool,
+) -> str:
+    all_up = all(t.healthy for t in tunnels)
+    overall_icon = "🟢" if (all_up and routing_synced) else ("🟡" if any(t.healthy for t in tunnels) else "🔴")
+    sync_badge = "синхрон ✓" if routing_synced else "рассинхрон ⚠️"
+    spares = [ip for ip in cfg.candidates if ip != state.active_ip]
+    spares_str = ", ".join(f"<code>{esc(ip)}</code>" for ip in spares) if spares else "нет"
+
+    lines = [
+        f"{overall_icon} <b>{esc(metrics.hostname)} · Панель управления</b>",
+        "",
+        f"<b>IPv4 выход:</b> <code>{esc(state.active_ip)}</code> ({sync_badge})",
+        f"<b>Резерв:</b> {spares_str}",
+        "",
+        "<b>Туннели:</b>",
+    ]
+    for t in tunnels:
+        icon = "🟢" if t.healthy else "🔴"
+        rtt_s = f"{t.rtt_ms:.1f} ms" if t.rtt_ms is not None else ("OK" if t.healthy else "DOWN")
+        hs_s = format_duration(t.handshake_age_sec)
+        lines.append(f"{icon} <b>{esc(t.label)}</b> · <code>{esc(rtt_s)}</code> · hs <code>{esc(hs_s)}</code>")
+        lines.append(f"    RX <code>{esc(format_bytes(t.rx_bytes))}</code> · TX <code>{esc(format_bytes(t.tx_bytes))}</code>")
+
+    mem_pct = (100.0 * metrics.mem_used_bytes / metrics.mem_total_bytes) if metrics.mem_total_bytes > 0 else None
+    disk_pct = (100.0 * metrics.disk_used_bytes / metrics.disk_total_bytes) if metrics.disk_total_bytes > 0 else None
+    ct_str = (
+        f"<code>{metrics.conntrack_count} / {metrics.conntrack_max}</code>"
+        if (metrics.conntrack_count is not None and metrics.conntrack_max is not None)
+        else "<code>—</code>"
+    )
+    cc_status = "SSE-пробы ✓" if has_chebur_token else "только списки"
+    last_sw = (
+        f"{format_duration(max(0.0, time.time() - state.last_switch_ts))} назад"
+        if state.last_switch_ts > 0
+        else "не было"
+    )
+
+    lines.extend(
+        [
+            "",
+            f"<b>Сервер {esc(metrics.hostname)}:</b> ⏱ <code>{esc(format_duration(metrics.uptime_sec))}</code>",
+            f"CPU <code>{esc(format_bar(metrics.cpu_percent))}</code> · LA <code>{metrics.load1:.2f}</code>",
+            f"RAM <code>{esc(format_bar(mem_pct))}</code> · <code>{esc(format_bytes(metrics.mem_used_bytes))} / {esc(format_bytes(metrics.mem_total_bytes))}</code>",
+            f"DSK <code>{esc(format_bar(disk_pct))}</code> · <code>{esc(format_bytes(metrics.disk_used_bytes))} / {esc(format_bytes(metrics.disk_total_bytes))}</code>",
+            f"NAT: {ct_str} соединений",
+            "",
+            f"<b>Failover:</b> Cheburcheck <code>{esc(cc_status)}</code> · смен: <code>{esc(last_sw)}</code>",
+            f"<i>Обновлено: {esc(now_msk_str())}</i>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_vpn_view(
+    cfg: Config,
+    state: FailoverState,
+    tunnels: list[TunnelSnapshot],
+    table_src: str | None,
+    main_src: str | None,
+    nft_ip: str | None,
+    rule_ok: bool,
+) -> str:
+    lines = ["🌐 <b>VPN-туннели и маршрутизация</b>", ""]
+    for t in tunnels:
+        icon = "🟢" if t.healthy else "🔴"
+        rtt_s = f"{t.rtt_ms:.1f} ms" if t.rtt_ms is not None else ("OK" if t.healthy else "DOWN")
+        hs_s = format_duration(t.handshake_age_sec)
+        ep_s = t.endpoint or "—"
+        lines.append(f"{icon} <b>{esc(t.label)}</b>")
+        lines.append(f"  Пинг: <code>{esc(rtt_s)}</code> · Handshake: <code>{esc(hs_s)}</code> назад")
+        lines.append(f"  Endpoint: <code>{esc(ep_s)}</code>")
+        lines.append(f"  Трафик: RX <code>{esc(format_bytes(t.rx_bytes))}</code> · TX <code>{esc(format_bytes(t.tx_bytes))}</code>")
+        if t.rx_bps is not None and t.tx_bps is not None:
+            lines.append(f"  Сейчас: RX <code>{esc(format_rate(t.rx_bps))}</code> · TX <code>{esc(format_rate(t.tx_bps))}</code>")
+        lines.append("")
+
+    def chk(actual: str | None) -> str:
+        mark = "✓" if actual == state.active_ip else "⚠️"
+        return f"<code>{esc(actual or '—')}</code> {mark}"
+
+    rule_mark = "✓" if rule_ok else "⚠️"
+    lines.extend(
+        [
+            "<b>Маршрутизация и SNAT:</b>",
+            f"• State active IP: <code>{esc(state.active_ip)}</code>",
+            f"• Table {cfg.route_table} src: {chk(table_src)}",
+            f"• Main route src: {chk(main_src)}",
+            f"• nftables SNAT: {chk(nft_ip)}",
+            f"• fwmark rule: <code>{esc(cfg.fw_mark)} → {cfg.route_table}</code> {rule_mark}",
+            "",
+            f"<i>Обновлено: {esc(now_msk_str())}</i>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_server_view(metrics: SystemMetrics) -> str:
+    mem_pct = (100.0 * metrics.mem_used_bytes / metrics.mem_total_bytes) if metrics.mem_total_bytes > 0 else None
+    disk_pct = (100.0 * metrics.disk_used_bytes / metrics.disk_total_bytes) if metrics.disk_total_bytes > 0 else None
+    lines = [
+        f"🖥 <b>Сервер {esc(metrics.hostname)}</b>",
+        f"Ядро: <code>{esc(metrics.kernel)}</code>",
+        f"Аптайм: <code>{esc(format_duration(metrics.uptime_sec))}</code>",
+        "",
+        f"<b>CPU</b> ({metrics.cpu_count} vCPU): <code>{esc(format_bar(metrics.cpu_percent))}</code>",
+        f"Load avg: <code>{metrics.load1:.2f} / {metrics.load5:.2f} / {metrics.load15:.2f}</code>",
+        "",
+        f"<b>RAM:</b> <code>{esc(format_bar(mem_pct))}</code>",
+        f"  <code>{esc(format_bytes(metrics.mem_used_bytes))} / {esc(format_bytes(metrics.mem_total_bytes))}</code>",
+    ]
+    if metrics.swap_total_bytes > 0:
+        swap_pct = 100.0 * metrics.swap_used_bytes / metrics.swap_total_bytes
+        lines.append(
+            f"<b>Swap:</b> <code>{esc(format_bar(swap_pct))}</code> · "
+            f"<code>{esc(format_bytes(metrics.swap_used_bytes))} / {esc(format_bytes(metrics.swap_total_bytes))}</code>"
+        )
+    lines.extend(
+        [
+            "",
+            f"<b>Диск /:</b> <code>{esc(format_bar(disk_pct))}</code>",
+            f"  <code>{esc(format_bytes(metrics.disk_used_bytes))} / {esc(format_bytes(metrics.disk_total_bytes))}</code>",
+            "",
+            f"<b>Сеть ({esc(metrics.wan_interface)}):</b>",
+            f"  Сейчас: ↓ <code>{esc(format_rate(metrics.wan_rx_bps))}</code> · ↑ <code>{esc(format_rate(metrics.wan_tx_bps))}</code>",
+            f"  Всего: ↓ <code>{esc(format_bytes(metrics.wan_rx_bytes))}</code> · ↑ <code>{esc(format_bytes(metrics.wan_tx_bytes))}</code>",
+        ]
+    )
+    if metrics.conntrack_count is not None and metrics.conntrack_max:
+        ct_pct = 100.0 * metrics.conntrack_count / metrics.conntrack_max
+        lines.append(f"<b>NAT conntrack:</b> <code>{metrics.conntrack_count} / {metrics.conntrack_max}</code> ({ct_pct:.1f}%)")
+    lines.append("")
+    lines.append(f"<i>Обновлено: {esc(now_msk_str())}</i>")
+    return "\n".join(lines)
+
+
+def render_ping_view(
+    cfg: Config,
+    active_ip: str,
+    tunnel_pings: list[tuple[str, bool, float | None]],
+    broom_wan_pings: list[tuple[str, bool, float | None]],
+    wan_pings: list[tuple[str, bool, float | None]],
+    ipv6_ok: bool,
+) -> str:
+    def fmt_line(label: str, ok: bool, rtt: float | None, badge: str = "") -> str:
+        icon = "🟢" if ok else "🔴"
+        val = f"{rtt:.1f} ms" if (ok and rtt is not None) else ("OK" if ok else "FAIL")
+        suffix = f" {badge}" if badge else ""
+        return f"{icon} {esc(label)}{suffix}: <code>{esc(val)}</code>"
+
+    lines = ["📡 <b>Проверка связности</b>", "", "<b>Внутри туннелей:</b>"]
+    for lbl, ok, rtt in tunnel_pings:
+        lines.append(fmt_line(lbl, ok, rtt))
+
+    lines.extend(["", f"<b>WAN до broom ({esc(cfg.peer_wan_ip)}) с каждого IPv4:</b>"])
+    for ip, ok, rtt in broom_wan_pings:
+        badge = "★" if ip == active_ip else ""
+        lines.append(fmt_line(ip, ok, rtt, badge=badge))
+
+    lines.extend(["", "<b>Внешний интернет с bram:</b>"])
+    for target, ok, rtt in wan_pings:
+        lines.append(fmt_line(target, ok, rtt))
+    lines.append(f"{'🟢' if ipv6_ok else '🔴'} IPv6 (2620:fe::10): <code>{'OK' if ipv6_ok else 'FAIL'}</code>")
+    lines.extend(["", f"<i>Проверено: {esc(now_msk_str())}</i>"])
+    return "\n".join(lines)
+
+
+def render_check_view(
+    cfg: Config,
+    active_ip: str,
+    results: list[tuple[str, bool | None, float | None, CheburcheckResult]],
+    has_chebur_token: bool,
+) -> str:
+    mode = "списки + SSE-пробы РФ ✓" if has_chebur_token else "только списки (API-токен не подключён)"
+    lines = [
+        "🛡 <b>Проверка через Cheburcheck</b>",
+        f"Режим: <code>{esc(mode)}</code>",
+        "",
+    ]
+    for target, ping_ok, rtt, cc in results:
+        badge = " ★" if target == active_ip else ""
+        if not cc.available:
+            icon = "⚠️"
+            verdict = f"ошибка ({cc.error or cc.verdicts_summary})"
+        elif cc.blocked:
+            icon = "🔴"
+            verdict = "ЗАБЛОКИРОВАН"
+        else:
+            icon = "🟢"
+            verdict = "Чист"
+        lines.append(f"{icon} <b><code>{esc(target)}</code>{badge}</b> — <b>{esc(verdict)}</b>")
+        if cc.geo_summary:
+            lines.append(f"  Geo: <code>{esc(cc.geo_summary)}</code>")
+        if ping_ok is not None:
+            p_str = f"OK ({rtt:.1f} ms)" if (ping_ok and rtt is not None) else ("OK" if ping_ok else "FAIL")
+            lines.append(f"  Ping broom: <code>{esc(p_str)}</code>")
+        lines.append(f"  Списки: <code>{'в бане' if cc.list_blocked else 'нет'}</code>")
+        if cc.probe_ok or cc.probe_blocked or cc.probe_uncertain:
+            lines.append(
+                f"  Пробы РФ: 🟢 <code>{cc.probe_ok}</code> · 🔴 <code>{cc.probe_blocked}</code> · 🟡 <code>{cc.probe_uncertain}</code>"
+            )
+            for det in cc.provider_details[:8]:
+                lines.append(f"    {esc(det)}")
+        elif has_chebur_token and cc.available and "probe" in cc.verdicts_summary:
+            lines.append(f"  Пробы РФ: <code>{esc(cc.verdicts_summary)}</code>")
+        lines.append("")
+
+    lines.append(f"<i>Проверено: {esc(now_msk_str())}</i>")
+    return "\n".join(lines)
+
+
+def render_help_view(cfg: Config) -> str:
+    return "\n".join(
+        [
+            "🤖 <b>bram · VPN-бот и дашборд</b>",
+            "",
+            "/status — 📊 Главный дашборд (IPv4, туннели, ресурсы сервера)",
+            "/vpn — 🌐 Подробно про туннели, текущую скорость и маршруты",
+            "/server — 🖥 CPU, RAM, диск, сеть <code>eth0</code> и NAT conntrack",
+            "/ping — 📡 Пинги туннелей, <code>broom</code> с каждого IPv4 и WAN",
+            "/check [ip|домен] — 🛡 Проверка кандидатов (или цели) в Cheburcheck",
+            "/switch [ip] — 🔀 Ручное переключение активного IPv4",
+            "/help — ❓ Эта справка",
+            "",
+            f"Кандидаты IPv4: {', '.join(f'<code>{esc(ip)}</code>' for ip in cfg.candidates)}",
+        ]
+    )
+
+
+def parse_bot_command(text: str) -> tuple[str, list[str]] | None:
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split()
+    cmd = parts[0].split("@", 1)[0].lower()
+    return cmd, parts[1:]
+
+
+def is_authorized_chat(incoming_chat_id: Any, allowed_chat_id: str | None) -> bool:
+    if not allowed_chat_id or incoming_chat_id is None:
+        return False
+    return str(incoming_chat_id).strip() == str(allowed_chat_id).strip()
+
+
+def is_valid_check_target(target: str) -> bool:
+    return bool(CHECK_TARGET_RE.fullmatch(target))
 
 
 def wait_for_recovery(cfg: Config) -> tuple[bool, float | None]:
@@ -658,25 +1444,32 @@ def format_report_line(r: ProbeReport) -> str:
 def handle_incident(
     cfg: Config,
     state: FailoverState,
+    state_lock: threading.Lock,
     bot_token: str | None,
     chat_id: str | None,
     chebur_token: str | None,
 ) -> None:
     now = time.time()
-    if now - state.last_switch_ts < cfg.cooldown_seconds:
-        remaining = int(cfg.cooldown_seconds - (now - state.last_switch_ts))
+    with state_lock:
+        active_ip = state.active_ip
+        last_switch_ts = state.last_switch_ts
+        last_alert_ts = state.last_alert_ts
+        last_alert_kind = state.last_alert_kind
+
+    if now - last_switch_ts < cfg.cooldown_seconds:
+        remaining = int(cfg.cooldown_seconds - (now - last_switch_ts))
         log(f"Tunnel unhealthy, but switch cooldown active ({remaining}s remaining)")
         return
 
-    if not check_wan_health(cfg, state.active_ip):
+    if not check_wan_health(cfg, active_ip):
         log("WARN: bram WAN connectivity check failed; skipping failover")
         return
 
-    log(f"Tunnel {cfg.interface} failed {cfg.failure_threshold} checks; probing active IP {state.active_ip}")
-    active_ping_ok, active_rtt = ping_ipv4(cfg.peer_wan_ip, source_ip=state.active_ip, count=2, timeout=2)
-    active_cc = query_cheburcheck(cfg, state.active_ip, chebur_token)
+    log(f"Tunnel {cfg.interface} failed {cfg.failure_threshold} checks; probing active IP {active_ip}")
+    active_ping_ok, active_rtt = ping_ipv4(cfg.peer_wan_ip, source_ip=active_ip, count=2, timeout=2)
+    active_cc = query_cheburcheck(cfg, active_ip, chebur_token)
     active_report = ProbeReport(
-        ip=state.active_ip,
+        ip=active_ip,
         broom_ping_ok=active_ping_ok,
         broom_rtt_ms=active_rtt,
         cheburcheck=active_cc,
@@ -686,7 +1479,7 @@ def handle_incident(
     candidate_reports: list[ProbeReport] = []
     if active_cc.blocked or not active_ping_ok:
         for cand_ip in cfg.candidates:
-            if cand_ip == state.active_ip:
+            if cand_ip == active_ip:
                 continue
             c_ping_ok, c_rtt = ping_ipv4(cfg.peer_wan_ip, source_ip=cand_ip, count=2, timeout=2)
             # Only spend a Cheburcheck API call on a candidate if it can actually reach broom
@@ -712,13 +1505,17 @@ def handle_incident(
     log(f"Decision: {decision} ({reason})")
 
     if decision == "switch" and target_ip:
-        old_ip = state.active_ip
-        apply_active_ip(cfg, target_ip, reset_peer_endpoint=True)
-        state.active_ip = target_ip
-        state.last_switch_ts = time.time()
-        state.last_alert_ts = state.last_switch_ts
-        state.last_alert_kind = "switch"
-        save_state(cfg, state)
+        with state_lock:
+            if state.active_ip != active_ip:
+                log(f"Active IP already changed concurrently ({active_ip} -> {state.active_ip}); aborting auto-switch")
+                return
+            old_ip = state.active_ip
+            apply_active_ip(cfg, target_ip, reset_peer_endpoint=True)
+            state.active_ip = target_ip
+            state.last_switch_ts = time.time()
+            state.last_alert_ts = state.last_switch_ts
+            state.last_alert_kind = "switch"
+            save_state(cfg, state)
 
         recovered, rec_rtt = wait_for_recovery(cfg)
         rec_text = (
@@ -727,7 +1524,7 @@ def handle_incident(
             )
         )
         lines = [
-            f"🔄 bram awg-failover: смена IPv4",
+            "🔄 bram awg-failover: смена IPv4",
             f"Старый IP: {old_ip}",
             f"Новый IP: {target_ip}",
             f"Причина: {reason}",
@@ -737,16 +1534,17 @@ def handle_incident(
             format_report_line(active_report),
             *(format_report_line(r) for r in candidate_reports),
         ]
-        send_telegram(bot_token, chat_id, "\n".join(lines))
+        send_telegram(bot_token, chat_id, "\n".join(lines), reply_markup=dashboard_keyboard("status"))
         return
 
     # Rate-limit non-switch alerts (at most once per cooldown window for the same kind).
-    if state.last_alert_kind == decision and (now - state.last_alert_ts) < cfg.cooldown_seconds:
+    if last_alert_kind == decision and (now - last_alert_ts) < cfg.cooldown_seconds:
         return
 
-    state.last_alert_ts = now
-    state.last_alert_kind = decision
-    save_state(cfg, state)
+    with state_lock:
+        state.last_alert_ts = now
+        state.last_alert_kind = decision
+        save_state(cfg, state)
 
     icon = "🚨" if decision == "all_blocked" else "⚠️"
     title = {
@@ -756,14 +1554,333 @@ def handle_incident(
     }.get(decision, f"bram awg-failover: {decision}")
     lines = [
         f"{icon} {title}",
-        f"Активный IP: {state.active_ip}",
+        f"Активный IP: {active_ip}",
         f"Причина: {reason}",
         "",
         "Диагностика:",
         format_report_line(active_report),
         *(format_report_line(r) for r in candidate_reports),
     ]
-    send_telegram(bot_token, chat_id, "\n".join(lines))
+    send_telegram(bot_token, chat_id, "\n".join(lines), reply_markup=dashboard_keyboard("status"))
+
+
+class TelegramBotPoller:
+    """Interactive Telegram dashboard bot running via long polling in a background thread."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        state: FailoverState,
+        state_lock: threading.Lock,
+        bot_token: str,
+        chat_id: str,
+        chebur_token: str | None,
+        stop_event: threading.Event,
+    ) -> None:
+        self.cfg = cfg
+        self.state = state
+        self.state_lock = state_lock
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.chebur_token = chebur_token
+        self.stop_event = stop_event
+        self.started_ts = time.time()
+
+    def _snapshot_state(self) -> FailoverState:
+        with self.state_lock:
+            return dataclasses.replace(self.state)
+
+    def _build_status(self) -> tuple[str, dict[str, Any]]:
+        st = self._snapshot_state()
+        tunnels = collect_all_tunnels(self.cfg, sample_rate_sec=0.0)
+        metrics = collect_system_metrics(self.cfg.wan_interface, sample_sec=0.35)
+        routing_synced = (
+            get_live_route_src(self.cfg.route_table) == st.active_ip
+            and get_live_route_src("main") == st.active_ip
+            and get_live_nft_snat_ip(self.cfg) == st.active_ip
+            and has_fwmark_rule(self.cfg)
+        )
+        text = render_status_dashboard(
+            self.cfg, st, tunnels, metrics, routing_synced, bool(self.chebur_token)
+        )
+        return text, dashboard_keyboard("status")
+
+    def _build_vpn(self) -> tuple[str, dict[str, Any]]:
+        st = self._snapshot_state()
+        tunnels = collect_all_tunnels(self.cfg, sample_rate_sec=0.8)
+        text = render_vpn_view(
+            self.cfg,
+            st,
+            tunnels,
+            get_live_route_src(self.cfg.route_table),
+            get_live_route_src("main"),
+            get_live_nft_snat_ip(self.cfg),
+            has_fwmark_rule(self.cfg),
+        )
+        return text, dashboard_keyboard("vpn")
+
+    def _build_server(self) -> tuple[str, dict[str, Any]]:
+        metrics = collect_system_metrics(self.cfg.wan_interface, sample_sec=0.8)
+        return render_server_view(metrics), dashboard_keyboard("server")
+
+    def _build_ping(self) -> tuple[str, dict[str, Any]]:
+        st = self._snapshot_state()
+        tunnel_pings: list[tuple[str, bool, float | None]] = []
+        ok0, rtt0 = ping_ipv4(self.cfg.tunnel_peer_ip, source_ip=self.cfg.tunnel_local_ip, count=2, timeout=2)
+        tunnel_pings.append((f"Дом ({self.cfg.interface} → {self.cfg.tunnel_peer_ip})", ok0, rtt0))
+        for extra in self.cfg.extra_tunnels:
+            ok_e, rtt_e = ping_ipv4(extra.tunnel_peer_ip, source_ip=extra.tunnel_local_ip, count=2, timeout=2)
+            tunnel_pings.append((f"{extra.label} ({extra.interface} → {extra.tunnel_peer_ip})", ok_e, rtt_e))
+
+        broom_wan_pings: list[tuple[str, bool, float | None]] = []
+        for cand in self.cfg.candidates:
+            ok_c, rtt_c = ping_ipv4(self.cfg.peer_wan_ip, source_ip=cand, count=2, timeout=2)
+            broom_wan_pings.append((cand, ok_c, rtt_c))
+
+        wan_pings: list[tuple[str, bool, float | None]] = []
+        for target in self.cfg.wan_probe_targets:
+            ok_w, rtt_w = ping_ipv4(target, source_ip=st.active_ip, count=2, timeout=2)
+            wan_pings.append((target, ok_w, rtt_w))
+
+        ipv6_ok = ping_ipv6("2620:fe::10", count=2, timeout=2)
+        text = render_ping_view(self.cfg, st.active_ip, tunnel_pings, broom_wan_pings, wan_pings, ipv6_ok)
+        return text, dashboard_keyboard("ping")
+
+    def _run_check(self, targets: list[str], message_id: int | None) -> None:
+        st = self._snapshot_state()
+        wait_text = (
+            f"⏳ <b>Проверяю через Cheburcheck</b> ({', '.join(f'<code>{esc(t)}</code>' for t in targets)})…\n"
+            f"<i>Обычно занимает 5–30 секунд.</i>"
+        )
+        if message_id is not None:
+            edit_telegram_message(self.bot_token, self.chat_id, message_id, wait_text)
+        else:
+            message_id = send_telegram(self.bot_token, self.chat_id, wait_text, parse_mode="HTML")
+
+        results: list[tuple[str, bool | None, float | None, CheburcheckResult]] = []
+        for target in targets:
+            ping_ok: bool | None = None
+            rtt: float | None = None
+            if target in self.cfg.candidates:
+                ping_ok, rtt = ping_ipv4(self.cfg.peer_wan_ip, source_ip=target, count=2, timeout=2)
+            cc = query_cheburcheck(self.cfg, target, self.chebur_token)
+            results.append((target, ping_ok, rtt, cc))
+
+        text = render_check_view(self.cfg, st.active_ip, results, bool(self.chebur_token))
+        kb = dashboard_keyboard("check")
+        if message_id is not None:
+            edit_telegram_message(self.bot_token, self.chat_id, message_id, text, reply_markup=kb)
+        else:
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+
+    def _run_switch(self, target_ip: str, message_id: int | None) -> None:
+        if target_ip not in self.cfg.candidates:
+            msg = f"❌ IP <code>{esc(target_ip)}</code> не в списке кандидатов: {', '.join(f'<code>{esc(c)}</code>' for c in self.cfg.candidates)}"
+            self._reply_or_edit(message_id, msg, dashboard_keyboard("status"))
+            return
+
+        with self.state_lock:
+            old_ip = self.state.active_ip
+            if old_ip == target_ip:
+                msg = f"ℹ️ IP <code>{esc(target_ip)}</code> уже активен."
+                self._reply_or_edit(message_id, msg, dashboard_keyboard("status"))
+                return
+
+        progress = f"⏳ Переключаю активный IPv4: <code>{esc(old_ip)}</code> → <code>{esc(target_ip)}</code>…"
+        if message_id is not None:
+            edit_telegram_message(self.bot_token, self.chat_id, message_id, progress)
+        else:
+            message_id = send_telegram(self.bot_token, self.chat_id, progress, parse_mode="HTML")
+
+        try:
+            with self.state_lock:
+                old_ip = self.state.active_ip
+                apply_active_ip(self.cfg, target_ip, reset_peer_endpoint=True)
+                self.state.active_ip = target_ip
+                self.state.last_switch_ts = time.time()
+                self.state.last_alert_ts = self.state.last_switch_ts
+                self.state.last_alert_kind = "manual_switch"
+                save_state(self.cfg, self.state)
+        except Exception as exc:
+            err = redact_secrets(str(exc), self.bot_token, self.chebur_token)
+            self._reply_or_edit(message_id, f"❌ Ошибка переключения: <code>{esc(err)}</code>", dashboard_keyboard("status"))
+            return
+
+        log(f"Manual Telegram IPv4 switch: {old_ip} -> {target_ip}")
+        recovered, rec_rtt = wait_for_recovery(self.cfg)
+        rec_text = (
+            f"🟢 восстановлен (<code>{rec_rtt:.1f} ms</code>)"
+            if (recovered and rec_rtt is not None)
+            else ("🟢 восстановлен" if recovered else "🟡 пока не отвечает (ждёт handshake)")
+        )
+        msg = "\n".join(
+            [
+                "🔀 <b>Ручное переключение IPv4 выполнено</b>",
+                f"Старый IP: <code>{esc(old_ip)}</code>",
+                f"Новый IP: <code>{esc(target_ip)}</code>",
+                f"Туннель {esc(self.cfg.interface)}: {rec_text}",
+                "",
+                f"<i>Выполнено: {esc(now_msk_str())}</i>",
+            ]
+        )
+        self._reply_or_edit(message_id, msg, dashboard_keyboard("status"))
+
+    def _reply_or_edit(self, message_id: int | None, text: str, reply_markup: dict[str, Any] | None = None) -> None:
+        if message_id is not None:
+            edit_telegram_message(self.bot_token, self.chat_id, message_id, text, reply_markup=reply_markup)
+        else:
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=reply_markup)
+
+    def _handle_command(self, cmd: str, args: list[str]) -> None:
+        if cmd in ("/start", "/status", "/dash"):
+            text, kb = self._build_status()
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+        elif cmd == "/vpn":
+            text, kb = self._build_vpn()
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+        elif cmd == "/server":
+            text, kb = self._build_server()
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+        elif cmd == "/ping":
+            text, kb = self._build_ping()
+            send_telegram(self.bot_token, self.chat_id, text, parse_mode="HTML", reply_markup=kb)
+        elif cmd == "/check":
+            if args:
+                target = args[0].strip()
+                if not is_valid_check_target(target):
+                    send_telegram(
+                        self.bot_token,
+                        self.chat_id,
+                        "❌ Некорректная цель. Пример: <code>/check 217.144.189.29</code> или <code>/check discord.com</code>",
+                        parse_mode="HTML",
+                    )
+                    return
+                self._run_check([target], None)
+            else:
+                self._run_check(list(self.cfg.candidates), None)
+        elif cmd == "/switch":
+            if args:
+                self._run_switch(args[0].strip(), None)
+            else:
+                st = self._snapshot_state()
+                text = f"🔀 <b>Переключение активного IPv4</b>\nТекущий: <code>{esc(st.active_ip)}</code>\nВыбери новый адрес:"
+                send_telegram(
+                    self.bot_token,
+                    self.chat_id,
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=switch_menu_keyboard(self.cfg, st.active_ip),
+                )
+        elif cmd == "/help":
+            send_telegram(
+                self.bot_token,
+                self.chat_id,
+                render_help_view(self.cfg),
+                parse_mode="HTML",
+                reply_markup=dashboard_keyboard("status"),
+            )
+
+    def _handle_callback(self, cb: dict[str, Any]) -> None:
+        cb_id = str(cb.get("id", ""))
+        data = str(cb.get("data", ""))
+        msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        if not is_authorized_chat(chat.get("id"), self.chat_id):
+            return
+        message_id = msg.get("message_id") if isinstance(msg.get("message_id"), int) else None
+
+        if data == "cb:noop":
+            answer_callback_query(self.bot_token, cb_id, "Этот IP уже активен")
+            return
+        if data == "cb:status":
+            answer_callback_query(self.bot_token, cb_id, "Обновляю дашборд…")
+            text, kb = self._build_status()
+            self._reply_or_edit(message_id, text, kb)
+        elif data == "cb:vpn":
+            answer_callback_query(self.bot_token, cb_id, "Собираю метрики VPN…")
+            text, kb = self._build_vpn()
+            self._reply_or_edit(message_id, text, kb)
+        elif data == "cb:server":
+            answer_callback_query(self.bot_token, cb_id, "Собираю метрики сервера…")
+            text, kb = self._build_server()
+            self._reply_or_edit(message_id, text, kb)
+        elif data == "cb:ping":
+            answer_callback_query(self.bot_token, cb_id, "Пингую…")
+            text, kb = self._build_ping()
+            self._reply_or_edit(message_id, text, kb)
+        elif data == "cb:check":
+            answer_callback_query(self.bot_token, cb_id, "Запускаю Cheburcheck…")
+            self._run_check(list(self.cfg.candidates), message_id)
+        elif data == "cb:switch_menu":
+            answer_callback_query(self.bot_token, cb_id)
+            st = self._snapshot_state()
+            text = f"🔀 <b>Переключение активного IPv4</b>\nТекущий: <code>{esc(st.active_ip)}</code>\nВыбери новый адрес:"
+            self._reply_or_edit(message_id, text, switch_menu_keyboard(self.cfg, st.active_ip))
+        elif data.startswith("cb:switch_do:"):
+            target_ip = data[len("cb:switch_do:") :]
+            answer_callback_query(self.bot_token, cb_id, f"Переключаю на {target_ip}…")
+            self._run_switch(target_ip, message_id)
+        else:
+            answer_callback_query(self.bot_token, cb_id)
+
+    def run(self) -> None:
+        if register_bot_commands(self.bot_token):
+            log("Registered Telegram bot commands via setMyCommands")
+        else:
+            log("WARN: failed to register Telegram bot commands (will still poll updates)")
+
+        offset = 0
+        backoff = 2
+        while not self.stop_event.is_set():
+            try:
+                res = telegram_api_call(
+                    self.bot_token,
+                    "getUpdates",
+                    {
+                        "offset": offset,
+                        "timeout": 15,
+                        "allowed_updates": ["message", "callback_query"],
+                    },
+                    timeout=25,
+                )
+                if not res:
+                    self.stop_event.wait(backoff)
+                    backoff = min(30, backoff * 2)
+                    continue
+                backoff = 2
+                updates = res.get("result")
+                if not isinstance(updates, list):
+                    continue
+                for upd in updates:
+                    if not isinstance(upd, dict):
+                        continue
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int) and uid >= offset:
+                        offset = uid + 1
+                    if "callback_query" in upd and isinstance(upd["callback_query"], dict):
+                        self._handle_callback(upd["callback_query"])
+                        continue
+                    msg = upd.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+                    if not is_authorized_chat(chat.get("id"), self.chat_id):
+                        continue
+                    msg_date = msg.get("date")
+                    if isinstance(msg_date, (int, float)) and msg_date < (self.started_ts - 60):
+                        continue
+                    text = msg.get("text")
+                    if not isinstance(text, str):
+                        continue
+                    parsed = parse_bot_command(text)
+                    if parsed is not None:
+                        cmd, args = parsed
+                        log(f"Telegram command received: {cmd}")
+                        self._handle_command(cmd, args)
+            except Exception as exc:
+                log(f"ERROR in Telegram bot poller: {redact_secrets(str(exc), self.bot_token, self.chebur_token)}")
+                self.stop_event.wait(backoff)
+                backoff = min(30, backoff * 2)
 
 
 def run_daemon(cfg: Config, cred_dir: Path | None) -> int:
@@ -772,56 +1889,66 @@ def run_daemon(cfg: Config, cred_dir: Path | None) -> int:
     chebur_token = read_optional_credential(cred_dir, cfg.cheburcheck_api_token_cred)
 
     state = load_state(cfg)
-    reconcile_active_ip(cfg, state.active_ip)
-    save_state(cfg, state)
+    state_lock = threading.Lock()
+    with state_lock:
+        reconcile_active_ip(cfg, state.active_ip)
+        save_state(cfg, state)
+
+    bot_enabled = bool(cfg.telegram_bot_commands and bot_token and chat_id)
     log(
         f"Started awg-failover on {cfg.interface}: active_ip={state.active_ip}, "
-        f"candidates={list(cfg.candidates)}, telegram={'on' if (bot_token and chat_id) else 'off'}, "
+        f"candidates={list(cfg.candidates)}, extra_tunnels={[t.interface for t in cfg.extra_tunnels]}, "
+        f"telegram={'on' if (bot_token and chat_id) else 'off'}, "
+        f"telegram_bot_commands={'on' if bot_enabled else 'off'}, "
         f"cheburcheck_probe_token={'on' if chebur_token else 'off'}"
     )
 
-    running = True
+    stop_event = threading.Event()
 
     def _stop(_signum: int, _frame: Any) -> None:
-        nonlocal running
-        running = False
+        stop_event.set()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+    if bot_enabled and bot_token and chat_id:
+        poller = TelegramBotPoller(
+            cfg=cfg,
+            state=state,
+            state_lock=state_lock,
+            bot_token=bot_token,
+            chat_id=chat_id,
+            chebur_token=chebur_token,
+            stop_event=stop_event,
+        )
+        threading.Thread(target=poller.run, name="telegram-bot", daemon=True).start()
+
     consecutive_failures = 0
-    while running:
+    while not stop_event.is_set():
         try:
-            reconcile_active_ip(cfg, state.active_ip)
+            with state_lock:
+                current_ip = state.active_ip
+                reconcile_active_ip(cfg, current_ip)
             healthy, rtt, hs_age = check_tunnel_health(cfg)
             if healthy:
                 if consecutive_failures > 0:
                     rtt_str = f"{rtt:.1f}ms" if rtt is not None else "ok"
-                    log(f"Tunnel {cfg.interface} healthy again (rtt={rtt_str}, active_ip={state.active_ip})")
+                    log(f"Tunnel {cfg.interface} healthy again (rtt={rtt_str}, active_ip={current_ip})")
                 consecutive_failures = 0
             else:
                 consecutive_failures += 1
                 hs_str = f"{int(hs_age)}s" if hs_age is not None else "none"
                 log(
                     f"Tunnel {cfg.interface} check failed ({consecutive_failures}/{cfg.failure_threshold}, "
-                    f"active_ip={state.active_ip}, hs_age={hs_str})"
+                    f"active_ip={current_ip}, hs_age={hs_str})"
                 )
                 if consecutive_failures >= cfg.failure_threshold:
-                    handle_incident(cfg, state, bot_token, chat_id, chebur_token)
+                    handle_incident(cfg, state, state_lock, bot_token, chat_id, chebur_token)
                     consecutive_failures = 0
         except Exception as exc:
-            safe_err = str(exc)
-            if bot_token:
-                safe_err = safe_err.replace(bot_token, "<redacted>")
-            if chebur_token:
-                safe_err = safe_err.replace(chebur_token, "<redacted>")
-            log(f"ERROR in failover loop: {safe_err}")
+            log(f"ERROR in failover loop: {redact_secrets(str(exc), bot_token, chebur_token)}")
 
-        # Sleep in 1s slices for responsive SIGTERM shutdown.
-        for _ in range(cfg.check_interval_seconds):
-            if not running:
-                break
-            time.sleep(1)
+        stop_event.wait(cfg.check_interval_seconds)
 
     log("Shutting down awg-failover")
     return 0

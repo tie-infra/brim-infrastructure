@@ -8,6 +8,33 @@ let
   cfg = config.services.awg-failover;
   settingsFormat = pkgs.formats.json { };
 
+  extraTunnelSubmodule = lib.types.submodule {
+    options = {
+      interface = lib.mkOption {
+        type = lib.types.str;
+        example = "awg1";
+        description = "Additional AmneziaWG interface name to include in status dashboards.";
+      };
+      label = lib.mkOption {
+        type = lib.types.str;
+        example = "Релей brim";
+        description = "Human-readable label shown for this tunnel in Telegram dashboard views.";
+      };
+      peerPublicKey = lib.mkOption {
+        type = lib.types.str;
+        description = "Base64 public key of the remote peer on this tunnel.";
+      };
+      tunnelLocalIp = lib.mkOption {
+        type = lib.types.str;
+        description = "Local IPv4 address inside this tunnel.";
+      };
+      tunnelPeerIp = lib.mkOption {
+        type = lib.types.str;
+        description = "Remote peer IPv4 address pinged for health checks.";
+      };
+    };
+  };
+
   configData = {
     inherit (cfg)
       interface
@@ -33,6 +60,8 @@ let
       recoveryWaitSeconds
       cheburcheckBaseUrl
       cheburcheckTimeoutSeconds
+      extraTunnels
+      telegramBotCommands
       ;
     stateFile = "/var/lib/awg-failover/state.json";
     telegramBotTokenCredential =
@@ -208,6 +237,18 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Optional runtime path to a file containing the Cheburcheck API token for /probe/<id> SSE scans.";
+    };
+
+    extraTunnels = lib.mkOption {
+      type = lib.types.listOf extraTunnelSubmodule;
+      default = [ ];
+      description = "Additional AmneziaWG tunnels monitored read-only for Telegram dashboard views.";
+    };
+
+    telegramBotCommands = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable interactive Telegram bot dashboard commands via long polling, strictly restricted to telegramChatIdFile.";
     };
 
     configFile = lib.mkOption {

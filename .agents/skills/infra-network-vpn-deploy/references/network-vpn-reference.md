@@ -7,7 +7,7 @@
             │
             ▼
   broom (OpenWrt, LAN 192.168.1.1, IPv4-only WAN)
-   ├─ Direct WAN: local_ips, bypass_ips, @ru_ips, @ru_dns_ips,
+   ├─ Direct WAN: local_ips, bypass_ips, @ru_ips, @ru_dns_ips4,
    │              @valve_sdr_ips UDP {3478, 27015-27200}
    └─ Foreign IPv4 + IPv6 (NAT66, mark 0x1 -> table 100)
             │
@@ -39,7 +39,8 @@
   - Inbound WAN `ct state new` gets `ct mark |= 0x2` so return traffic for WAN→LAN port forwards (declared in `hosts/broom/config.json`) always leaves via WAN.
   - Only `br-lan` traffic is policy-routed; DNS (`53`/`853`) stays local (`dnsmasq-full` + `https-dns-proxy` Quad9 DNS10 DoH).
   - `@ru_ips` / `@ru_ips6` refresh daily via `/etc/vpn-pbr/update-ru-ips.sh` (IPdeny).
-  - `@ru_dns_ips` / `@ru_dns_ips6` are populated dynamically by `dnsmasq` `ipset` entries in `hosts/broom/config.json`.
+  - `@ru_dns_ips4` / `@ru_dns_ips6` are populated dynamically by a single combined `dhcp.ru_dns` `ipset` entry in `hosts/broom/config.json` (generating one `nftset=.../4#...#ru_dns_ips4,6#...#ru_dns_ips6` line).
+  - `/etc/init.d/dnsmasq-v4only` runs a loopback-only `dnsmasq --filter-AAAA` helper on `127.0.0.1#5354` (upstream `https-dns-proxy` `127.0.0.1#5053`); main `dnsmasq` forwards all `ru_dns` domains there via `extraconftext` so direct-WAN domains return only IPv4 `A` records while foreign/VPN domains retain full `A + AAAA`.
   - Bypassed/RU IPv6 destinations are rejected immediately (`tcp reset` / `icmpv6 port-unreachable`) because WAN has no IPv6 — prevents 21s Windows TCP failover stalls.
   - `@valve_sdr_ips` bypasses only `udp dport { 3478, 27015-27200 }` to avoid `awg0` 1300B MTU drops on 1328B Valve SDR probes and NAT mismatch on RU P2P game servers (e.g., Enshrouded).
 - **Wake-on-LAN bridge (`bram` → `broom` → LAN):**

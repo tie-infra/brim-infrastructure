@@ -16,7 +16,7 @@ For full topology, routing/firewall mechanics, and validation checklists, read
 
 | Host / Scope | Role & Access | Configuration Files | Secrets (`.sops.yaml`) |
 | :--- | :--- | :--- | :--- |
-| **`broom`** | Home OpenWrt router (`hosts/broom/config.json` `host`, LAN `192.168.1.0/24`, IPv4-only WAN) | `hosts/broom/config.json` (UCI), `hosts/broom/files/` (`90-vpn-pbr.nft`, `update-ru-ips.sh`, `90-wol-arp`, crontab), `hosts/broom/README.md`, `packages/broom-deploy/` | `secrets/broom.sops.yaml` (`admin_tie`, `admin_brim` only) |
+| **`broom`** | Home OpenWrt router (`hosts/broom/config.json` `host`, LAN `192.168.1.0/24`, IPv4-only WAN) | `hosts/broom/config.json` (UCI), `hosts/broom/files/` (`90-vpn-pbr.nft`, `update-ru-ips.sh`, `90-wol-arp`, `dnsmasq-v4only`, crontab), `hosts/broom/README.md`, `packages/broom-deploy/` | `secrets/broom.sops.yaml` (`admin_tie`, `admin_brim` only) |
 | **`bram`** | Amsterdam exit VPS, NixOS (`nixos@bram-spare.brim.su`, active + spare IPv4 + IPv6 in `hosts/bram/networking.nix`) | `hosts/bram/{configuration,networking,amneziawg,awg-failover}.nix`, `modules/{amneziawg,awg-failover}.nix`, `packages/awg-failover/` | `secrets/bram.sops.yaml` (`admin_tie`, `admin_brim`, `server_bram`) |
 | **`brim`** | Moscow relay & services VPS, NixOS (`nixos@join.brim.su`, IPs in `hosts/brim/networking.nix`) | `hosts/brim/{configuration,networking,amneziawg,sing-box,caddy,caddy-routes}.nix`, `modules/{amneziawg,happ-sub,zapret/}.nix`, `packages/happ-sub/` | `secrets/brim.sops.yaml` (`admin_tie`, `admin_brim`, `server_brim`) |
 | **Composition** | Host assembly, overlays, CI & tasks | `configurations.nix`, `nixos-system.nix`, `nixpkgs.nix`, `Taskfile.yml`, `.github/workflows/deploy.yaml` | `.sops.yaml` |
@@ -25,7 +25,7 @@ For full topology, routing/firewall mechanics, and validation checklists, read
 
 ### 1. Home Router Split Routing & Firewall (`broom`)
 1. **IP/port bypasses & PBR rules:** edit `hosts/broom/files/usr/share/nftables.d/ruleset-post/90-vpn-pbr.nft` (`table inet vpn_pbr`).
-2. **Domain-based RU bypasses (`ru_dns`/`ru_dns6`), static DHCP leases, firewall rules, AWG UCI:** edit `hosts/broom/config.json` and update `hosts/broom/README.md`.
+2. **Domain-based direct-WAN bypasses (`ru_dns`), static DHCP leases, firewall rules, AWG UCI:** edit `hosts/broom/config.json` and update `hosts/broom/README.md`.
 3. **Preview & deploy (LAN only):**
    - Inside `nix develop`: `task diff:broom`, `task check:broom`, `task deploy:broom`.
    - From Windows without Nix:
@@ -73,7 +73,8 @@ For full topology, routing/firewall mechanics, and validation checklists, read
 
 ## Critical Operational Guardrails
 
-- **No broad CDN domains in `broom` `ru_dns`/`ru_dns6`:** WAN has no IPv6, so `ru_dns_ips6` immediately rejects IPv6 with TCP RST; bypassing shared CDNs (such as `steamcontent.com`) breaks Steam client/Store loading. Use narrow IP + UDP port rules (`@valve_sdr_ips`) for game traffic while keeping Store/Community TCP on VPN.
+- **OpenWrt `dnsmasq` dual-stack `nftset` & `dnsmasq-v4only` sync:** never split IPv4 and IPv6 sets for the same domains into two `config ipset` sections — `dnsmasq` only runs the first matching `nftset=` line. Keep both `ru_dns_ips4` and `ru_dns_ips6` (names ending in `4`/`6` so `S19dnsmasq` infers family even before `S19firewall` starts) in one `config ipset 'ru_dns'` section without `option family`. Also keep `dhcp.@dnsmasq[0].extraconftext` (`server=/.../127.0.0.1#5354` -> `dnsmasq-v4only` `--filter-AAAA`) in sync with `dhcp.ru_dns.domain` so direct-WAN domains never return unreachable `AAAA` records to clients without Happy Eyeballs.
+- **Steam & CDN bypasses on `broom`:** never bypass broad UI/shared CDNs (`*.steamstatic.com`, `akamaihd.net`, `store.steampowered.com`, `steamcommunity.com`) — keep Store/Community/UI on VPN. Pure SteamPipe depot downloads (`steamcontent.com`) have no IP overlap with Store/UI and bypass cleanly to direct IPv4 via `ru_dns` + `dnsmasq-v4only`. For Steam P2P/SDR games (e.g., Enshrouded), use narrow IP + UDP port rules (`@valve_sdr_ips`).
 - **OpenWrt `fw4` `nat` syntax:** `dest_ip` in `config nat` does not accept a list (`PARSE_LIST`); define one `nat` section per destination IP.
 - **Aeza PMTU & AWG 3.1 constraints:** Aeza underlay PMTU is `1452B` — keep `awg0` MTU `1300` and `awg1` MTU `1280`. With `HeaderProtectionKey` + `RandomTrailers`, keep `s1=s2=s3=s4` and `h1..h4 = "1".."4"`.
 - **Non-blocking Telegram bot:** dispatch `/wol`, `/check`, `/switch`, and dashboard callbacks in background daemon threads so long waits never block `getUpdates`.

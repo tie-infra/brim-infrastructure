@@ -46,6 +46,13 @@ in
       rekeyAfterTime = "90-110";
       randomTrailers = true;
       disableCookies = true;
+      # Narrow /32 routes into home LAN via broom for Wake-on-LAN broadcast
+      # (192.168.1.254) and online status pings for BrimPC-2 and WAIFU.
+      routes = [
+        "192.168.1.125/32"
+        "192.168.1.175/32"
+        "192.168.1.254/32"
+      ];
 
       peers = [
         {
@@ -56,6 +63,9 @@ in
           allowedIPs = [
             "10.66.0.2/32"
             "fd66:66:0::2/128"
+            "192.168.1.125/32"
+            "192.168.1.175/32"
+            "192.168.1.254/32"
           ];
         }
       ];

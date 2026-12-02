@@ -37,6 +37,21 @@ in
       }
     ];
 
+    wolTargets = [
+      {
+        id = "brim";
+        label = "BrimPC-2";
+        mac = "9C:6B:00:CD:6A:B3";
+        ip = "192.168.1.175";
+      }
+      {
+        id = "waifu";
+        label = "WAIFU";
+        mac = "18:C0:4D:AA:AF:7F";
+        ip = "192.168.1.125";
+      }
+    ];
+
     telegramBotTokenFile = config.sops.secrets."awg-failover/telegram-bot-token".path;
     telegramChatIdFile = config.sops.secrets."awg-failover/telegram-chat-id".path;
     cheburcheckApiTokenFile = config.sops.secrets."awg-failover/cheburcheck-api-token".path;

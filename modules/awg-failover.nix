@@ -35,6 +35,41 @@ let
     };
   };
 
+  wolTargetSubmodule = lib.types.submodule {
+    options = {
+      id = lib.mkOption {
+        type = lib.types.strMatching "^[a-z0-9_-]{1,32}$";
+        example = "brim";
+        description = "Short identifier used in /wol commands and Telegram callback buttons.";
+      };
+      label = lib.mkOption {
+        type = lib.types.str;
+        example = "BrimPC-2";
+        description = "Human-readable PC name shown in Telegram.";
+      };
+      mac = lib.mkOption {
+        type = lib.types.strMatching "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$";
+        example = "9C:6B:00:CD:6A:B3";
+        description = "Ethernet MAC address embedded in the Wake-on-LAN magic packet.";
+      };
+      ip = lib.mkOption {
+        type = lib.types.str;
+        example = "192.168.1.175";
+        description = "Static LAN IPv4 address pinged through the tunnel to check online status.";
+      };
+      broadcastIp = lib.mkOption {
+        type = lib.types.str;
+        default = "192.168.1.254";
+        description = "Broadcast-mapped IPv4 address on the remote LAN receiving UDP WoL magic packets.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 9;
+        description = "UDP destination port for Wake-on-LAN magic packets.";
+      };
+    };
+  };
+
   configData = {
     inherit (cfg)
       interface
@@ -61,6 +96,8 @@ let
       cheburcheckBaseUrl
       cheburcheckTimeoutSeconds
       extraTunnels
+      wolTargets
+      wolWakeTimeoutSeconds
       telegramBotCommands
       ;
     stateFile = "/var/lib/awg-failover/state.json";
@@ -243,6 +280,18 @@ in
       type = lib.types.listOf extraTunnelSubmodule;
       default = [ ];
       description = "Additional AmneziaWG tunnels monitored read-only for Telegram dashboard views.";
+    };
+
+    wolTargets = lib.mkOption {
+      type = lib.types.listOf wolTargetSubmodule;
+      default = [ ];
+      description = "Home LAN machines reachable via Wake-on-LAN over the monitored AmneziaWG tunnel.";
+    };
+
+    wolWakeTimeoutSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 45;
+      description = "Seconds to wait for a woken LAN machine to answer ICMP ping after sending a WoL magic packet.";
     };
 
     telegramBotCommands = lib.mkOption {

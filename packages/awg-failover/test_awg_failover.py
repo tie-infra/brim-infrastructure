@@ -267,6 +267,69 @@ class AwgFailoverTests(unittest.TestCase):
         self.assertIn("cb:noop", callbacks)
         self.assertIn("cb:switch_do:77.221.155.29", callbacks)
 
+    def test_wol_magic_packet_and_views(self) -> None:
+        pkt = af.build_wol_magic_packet("9C:6B:00:CD:6A:B3")
+        self.assertEqual(len(pkt), 102)
+        self.assertEqual(pkt[:6], b"\xff" * 6)
+        self.assertEqual(pkt[6:], bytes.fromhex("9c6b00cd6ab3") * 16)
+        self.assertEqual(af.build_wol_magic_packet("9c-6b-00-cd-6a-b3"), pkt)
+        with self.assertRaises(ValueError):
+            af.build_wol_magic_packet("not-a-mac")
+
+        brim = af.WolTarget("brim", "BrimPC-2", "9C:6B:00:CD:6A:B3", "192.168.1.175")
+        waifu = af.WolTarget("waifu", "WAIFU", "18:C0:4D:AA:AF:7F", "192.168.1.125")
+        cfg = af.Config(
+            interface="awg0",
+            wan_interface="eth0",
+            gateway="10.0.0.1",
+            fw_mark="0x6600",
+            route_table=110,
+            policy_rule_priority=100,
+            candidates=("217.144.189.29",),
+            peer_public_key="pub0",
+            peer_endpoint="broom.brim.su:41763",
+            peer_wan_ip="195.170.194.163",
+            tunnel_local_ip="10.66.0.1",
+            tunnel_peer_ip="10.66.0.2",
+            snat_subnet="10.66.0.0/23",
+            nft_table="inet vpn-nat",
+            nft_chain="postrouting-v4",
+            wan_probe_targets=("9.9.9.10",),
+            check_interval_seconds=30,
+            failure_threshold=3,
+            handshake_max_age_seconds=180,
+            cooldown_seconds=900,
+            recovery_wait_seconds=20,
+            cheburcheck_base_url="https://cheburcheck.ru/api/v1",
+            cheburcheck_timeout_seconds=35,
+            state_file=Path("/tmp/state.json"),
+            telegram_bot_token_cred=None,
+            telegram_chat_id_cred=None,
+            cheburcheck_api_token_cred=None,
+            wol_targets=(brim, waifu),
+        )
+        self.assertEqual(af.find_wol_target(cfg, "BRIM"), brim)
+        self.assertEqual(af.find_wol_target(cfg, "waifu"), waifu)
+        self.assertEqual(af.find_wol_target(cfg, "BrimPC-2"), brim)
+        self.assertIsNone(af.find_wol_target(cfg, "unknown"))
+
+        cmds = [c["command"] for c in af.build_bot_commands(cfg)]
+        self.assertIn("wol", cmds)
+        dash_kb = af.dashboard_keyboard("status", has_wol=True)
+        dash_cbs = [btn["callback_data"] for row in dash_kb["inline_keyboard"] for btn in row]
+        self.assertIn("cb:wol", dash_cbs)
+
+        statuses = [(brim, True, 45.6), (waifu, False, None)]
+        wol_html = af.render_wol_view(statuses)
+        self.assertIn("BrimPC-2", wol_html)
+        self.assertIn("45.6 ms", wol_html)
+        self.assertIn("WAIFU", wol_html)
+        self.assertIn("выключен", wol_html)
+        wkb = af.wol_keyboard(statuses)
+        wcbs = [btn["callback_data"] for row in wkb["inline_keyboard"] for btn in row]
+        self.assertIn("cb:wol_wake:brim", wcbs)
+        self.assertIn("cb:wol_wake:waifu", wcbs)
+
 
 if __name__ == "__main__":
     unittest.main()

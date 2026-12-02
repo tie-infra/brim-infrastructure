@@ -39,9 +39,7 @@ in
 
     telegramBotTokenFile = config.sops.secrets."awg-failover/telegram-bot-token".path;
     telegramChatIdFile = config.sops.secrets."awg-failover/telegram-chat-id".path;
-    # Uncomment together with the sops.secrets block below once
-    # awg-failover/cheburcheck-api-token is added to secrets/bram.sops.yaml:
-    # cheburcheckApiTokenFile = config.sops.secrets."awg-failover/cheburcheck-api-token".path;
+    cheburcheckApiTokenFile = config.sops.secrets."awg-failover/cheburcheck-api-token".path;
   };
 
   sops.secrets."awg-failover/telegram-bot-token" = {
@@ -54,8 +52,8 @@ in
     restartUnits = [ failoverService ];
   };
 
-  # sops.secrets."awg-failover/cheburcheck-api-token" = {
-  #   sopsFile = ../../secrets/bram.sops.yaml;
-  #   restartUnits = [ failoverService ];
-  # };
+  sops.secrets."awg-failover/cheburcheck-api-token" = {
+    sopsFile = ../../secrets/bram.sops.yaml;
+    restartUnits = [ failoverService ];
+  };
 }

@@ -538,7 +538,9 @@ def parse_cheburcheck_sse_details(lines: list[str]) -> tuple[int, int, int, str,
     summary = f"probes ok={ok_count}, blocked={blocked_count}, uncertain={uncertain_count}"
     if non_ok_details:
         summary += f" ({'; '.join(non_ok_details[:4])})"
-    return ok_count, blocked_count, uncertain_count, summary, tuple(all_details)
+    priority = {"🔴": 0, "🟡": 1, "🟢": 2}
+    ordered_details = tuple(sorted(all_details, key=lambda d: priority.get(d[:1], 3)))
+    return ok_count, blocked_count, uncertain_count, summary, ordered_details
 
 
 def parse_cheburcheck_sse_lines(lines: list[str]) -> tuple[int, int, int, str]:
@@ -622,7 +624,8 @@ def query_cheburcheck(cfg: Config, target_ip: str, api_token: str | None) -> Che
                             break
                         decoded = raw_line.decode("utf-8", errors="replace")
                         sse_lines.append(decoded)
-                        if decoded.strip() == "event: done":
+                        stripped = decoded.strip()
+                        if stripped.startswith("event:") and stripped[6:].strip() == "done":
                             # Read remaining data line(s) for done event.
                             for _ in range(3):
                                 extra = resp.readline()

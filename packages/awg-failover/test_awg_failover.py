@@ -41,6 +41,25 @@ class AwgFailoverTests(unittest.TestCase):
         self.assertIn("MTS:tspu_block", summary)
         self.assertIn("blocked=2", summary)
 
+        # Real Cheburcheck wire format omits spaces after `event:` / `data:`
+        compact = [
+            "event:started\n",
+            'data:{"id":"x","online_probes":2}\n',
+            "\n",
+            "event:result\n",
+            'data:{"probe_id":"1","provider":"Beeline","verdicts":["ok"]}\n',
+            "\n",
+            "event:result\n",
+            'data:{"probe_id":"2","provider":"MTS","verdicts":["tspu_block"]}\n',
+            "\n",
+            "event:done\n",
+            'data:{"status":"done"}\n',
+            "\n",
+        ]
+        ok2, blk2, unc2, _, details2 = af.parse_cheburcheck_sse_details(compact)
+        self.assertEqual((ok2, blk2, unc2), (1, 1, 0))
+        self.assertTrue(details2[0].startswith("🔴 MTS:"))
+
     def test_parse_latest_handshake(self) -> None:
         raw = "peerA\t0\n8dBtOq2tRr89IWmUkH9Tja7iZeCXZStnDIip4L4alVI=\t1795820000\n"
         self.assertIsNone(af.parse_latest_handshake(raw, "peerA"))

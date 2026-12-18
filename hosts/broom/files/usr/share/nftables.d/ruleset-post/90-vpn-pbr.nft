@@ -77,39 +77,6 @@ table inet vpn_pbr {
 		}
 	}
 
-	set local_ips6 {
-		type ipv6_addr
-		flags interval
-		elements = {
-			::1/128,
-			fc00::/7,
-			fe80::/10,
-			ff00::/8,
-			2a01:e5c0:4ce3:6600::/64
-		}
-	}
-
-	set bypass_ips6 {
-		type ipv6_addr
-		flags interval
-		elements = {
-			2a00:f440:0:614::/64
-		}
-	}
-
-	set ru_ips6 {
-		type ipv6_addr
-		flags interval
-		auto-merge
-		include "/etc/vpn-pbr/ru_ips6.nft"
-	}
-
-	set ru_dns_ips6 {
-		type ipv6_addr
-		flags timeout
-		timeout 1d
-	}
-
 	chain prerouting {
 		type filter hook prerouting priority mangle; policy accept;
 
@@ -133,20 +100,11 @@ table inet vpn_pbr {
 		meta nfproto ipv4 ip daddr @ru_ips counter return
 		meta nfproto ipv4 ip daddr @ru_dns_ips4 counter return
 		meta nfproto ipv4 ip daddr @valve_sdr_ips udp dport { 3478, 27015-27200 } counter return
+		# Direct WAN for Unreal Engine P2P/listen servers (7777-7778) and STUN/TURN
+		# relays (3478, e.g. EOS P2P) so hosted sessions avoid awg0's 1300B MTU and
+		# Amsterdam detour; TCP 443 auth/lobby traffic stays on VPN.
+		meta nfproto ipv4 udp sport { 7777, 7778 } counter return
+		meta nfproto ipv4 udp dport { 3478, 7777, 7778 } counter return
 		meta nfproto ipv4 counter meta mark set meta mark | 0x1 return
-
-		# IPv6 split routing via NAT66 over awg0:
-		# Lovit has no IPv6, so bypassed/RU IPv6 destinations cannot be routed
-		# over WAN. Reject them immediately with TCP RST / ICMPv6 port-unreach
-		# instead of falling through to ICMPv6 No Route (which Windows TCP
-		# ignores for 21s before failing over to IPv4 in WinSCP, SSH, etc.).
-		meta nfproto ipv6 ip6 daddr @local_ips6 return
-		meta nfproto ipv6 ip6 daddr @bypass_ips6 meta l4proto tcp counter reject with tcp reset
-		meta nfproto ipv6 ip6 daddr @bypass_ips6 counter reject with icmpv6 port-unreachable
-		meta nfproto ipv6 ip6 daddr @ru_ips6 meta l4proto tcp counter reject with tcp reset
-		meta nfproto ipv6 ip6 daddr @ru_ips6 counter reject with icmpv6 port-unreachable
-		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 meta l4proto tcp counter reject with tcp reset
-		meta nfproto ipv6 ip6 daddr @ru_dns_ips6 counter reject with icmpv6 port-unreachable
-		meta nfproto ipv6 counter meta mark set meta mark | 0x1
 	}
 }

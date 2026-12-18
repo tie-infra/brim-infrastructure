@@ -40,12 +40,6 @@
       "source": "hosts/broom/files/etc/hotplug.d/iface/90-wol-arp",
       "dest": "/etc/hotplug.d/iface/90-wol-arp",
       "mode": "0755"
-    },
-    {
-      "source": "hosts/broom/files/etc/init.d/dnsmasq-v4only",
-      "dest": "/etc/init.d/dnsmasq-v4only",
-      "mode": "0755",
-      "triggers": ["dnsmasq-v4only"]
     }
   ],
   "uci": {
@@ -94,18 +88,19 @@
     },
     "network": {
       "triggers": ["network"],
+      "deleteSections": [
+        "vpn_default6",
+        "vpn_src_rule6",
+        "vpn_mark_rule6"
+      ],
       "sections": [
         {
           "section": "lan",
           "type": "interface",
           "deleteOptions": [
-            "ip6assign"
-          ],
-          "lists": {
-            "ip6addr": [
-              "2a01:e5c0:4ce3:6600::1/64"
-            ]
-          }
+            "ip6assign",
+            "ip6addr"
+          ]
         },
         {
           "section": "wan",
@@ -165,8 +160,7 @@
           },
           "lists": {
             "addresses": [
-              "10.66.0.2/30",
-              "fd66:66:0::2/64"
+              "10.66.0.2/30"
             ]
           }
         },
@@ -183,8 +177,7 @@
           },
           "lists": {
             "allowed_ips": [
-              "0.0.0.0/0",
-              "::/0"
+              "0.0.0.0/0"
             ]
           }
         },
@@ -198,15 +191,6 @@
           }
         },
         {
-          "section": "vpn_default6",
-          "type": "route6",
-          "options": {
-            "interface": "awg0",
-            "target": "::/0",
-            "table": "100"
-          }
-        },
-        {
           "section": "vpn_src_rule",
           "type": "rule",
           "options": {
@@ -216,26 +200,8 @@
           }
         },
         {
-          "section": "vpn_src_rule6",
-          "type": "rule6",
-          "options": {
-            "src": "fd66:66:0::2/128",
-            "lookup": "100",
-            "priority": "100"
-          }
-        },
-        {
           "section": "vpn_mark_rule",
           "type": "rule",
-          "options": {
-            "mark": "0x1/0x1",
-            "lookup": "100",
-            "priority": "200"
-          }
-        },
-        {
-          "section": "vpn_mark_rule6",
-          "type": "rule6",
           "options": {
             "mark": "0x1/0x1",
             "lookup": "100",
@@ -252,12 +218,14 @@
       "sections": [
         {
           "section": "@dnsmasq[0]",
+          "deleteOptions": [
+            "extraconftext"
+          ],
           "options": {
             "filter_aaaa": "0",
             "filter_a": "0",
             "noresolv": "1",
-            "local": "/lan/s3.brim.su/join.brim.su/",
-            "extraconftext": "server=/ru/su/xn--p1ai/2gis.com/avito.st/brimworld.online/kod-api.com/kodikplay.com/kodikplayer.com/ozonusercontent.com/steamcontent.com/userapi.com/vk.com/vk.me/vkuseraudio.net/vkuserlive.net/vkuservideo.net/wbstatic.net/yandex.net/yastatic.net/127.0.0.1#5354"
+            "local": "/lan/s3.brim.su/join.brim.su/"
           },
           "lists": {
             "address": [
@@ -269,23 +237,19 @@
         {
           "section": "lan",
           "type": "dhcp",
+          "deleteOptions": [
+            "ra_slaac",
+            "ra_default",
+            "ra_mtu",
+            "ra_flags",
+            "dns"
+          ],
           "options": {
             "interface": "lan",
             "dhcpv4": "server",
-            "dhcpv6": "server",
-            "ra": "server",
-            "ra_slaac": "1",
-            "ra_default": "1",
-            "ra_mtu": "1300",
+            "dhcpv6": "disabled",
+            "ra": "disabled",
             "ndp": "disabled"
-          },
-          "lists": {
-            "ra_flags": [
-              "other-config"
-            ],
-            "dns": [
-              "2a01:e5c0:4ce3:6600::1"
-            ]
           }
         },
         {
@@ -355,8 +319,7 @@
           },
           "lists": {
             "name": [
-              "ru_dns_ips4",
-              "ru_dns_ips6"
+              "ru_dns_ips4"
             ],
             "domain": [
               "ru",
@@ -369,6 +332,7 @@
               "kodikplay.com",
               "kodikplayer.com",
               "ozonusercontent.com",
+              "pximg.net",
               "steamcontent.com",
               "userapi.com",
               "vk.com",
@@ -396,7 +360,7 @@
             "output": "ACCEPT",
             "forward": "DROP",
             "masq": "1",
-            "masq6": "1",
+            "masq6": "0",
             "mtu_fix": "1"
           },
           "lists": {

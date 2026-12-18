@@ -2,9 +2,7 @@
 set -eu
 
 URL_V4="https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone"
-URL_V6="https://www.ipdeny.com/ipv6/ipaddresses/aggregated/ru-aggregated.zone"
 DEST_V4="/etc/vpn-pbr/ru_ips.nft"
-DEST_V6="/etc/vpn-pbr/ru_ips6.nft"
 
 TMP_ZONE="/tmp/ru-aggregated.zone.tmp"
 TMP_ELEMS="/tmp/ru_ips.nft.tmp"
@@ -56,4 +54,3 @@ update_family() {
 }
 
 update_family "$URL_V4" "$DEST_V4" "ru_ips" '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' 4000 "IPv4"
-update_family "$URL_V6" "$DEST_V6" "ru_ips6" '^[0-9a-fA-F:]+/[0-9]+$' 1000 "IPv6"

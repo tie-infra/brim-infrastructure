@@ -122,19 +122,15 @@ class BroomDeployTests(unittest.TestCase):
             changed_files=[{"dest": "/etc/crontabs/root", "mode": "0600"}],
             uci_commands={"firewall": ["uci set firewall.vpn=zone", "uci commit firewall"]},
             diff_lines=["uci [section] firewall.vpn=zone"],
-            triggers={"firewall", "dnsmasq-v4only", "dnsmasq", "cron"},
+            triggers={"firewall", "dnsmasq", "cron"},
         )
         script = bd.build_apply_script(plan, "/tmp/broom-stage-1234", "deadbeef", 60, ["/etc/config"])
         self.assertIn("fw4 check", script)
         self.assertIn("sleep 60", script)
         self.assertIn("/etc/init.d/firewall restart", script)
         reload_section = script.split("# 7. Reload")[1]
-        self.assertIn("/etc/init.d/dnsmasq-v4only enable", reload_section)
-        self.assertIn("/etc/init.d/dnsmasq-v4only restart", reload_section)
-        self.assertLess(
-            reload_section.index("/etc/init.d/dnsmasq-v4only restart"),
-            reload_section.index("/etc/init.d/dnsmasq restart"),
-        )
+        self.assertIn("/etc/init.d/dnsmasq restart", reload_section)
+        self.assertIn("/etc/init.d/odhcpd restart", reload_section)
         self.assertIn("/etc/init.d/cron restart", reload_section)
         self.assertNotIn("/etc/init.d/network reload", reload_section)
 

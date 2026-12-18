@@ -434,8 +434,8 @@ def build_apply_script(
     lines.extend(
         [
             "",
-            "# 4. Ensure ru_ips.nft and ru_ips6.nft exist before fw4 check.",
-            "if ( [ ! -f /etc/vpn-pbr/ru_ips.nft ] || [ ! -f /etc/vpn-pbr/ru_ips6.nft ] ) && [ -x /etc/vpn-pbr/update-ru-ips.sh ]; then",
+            "# 4. Ensure ru_ips.nft exists before fw4 check.",
+            "if [ ! -f /etc/vpn-pbr/ru_ips.nft ] && [ -x /etc/vpn-pbr/update-ru-ips.sh ]; then",
             "  /etc/vpn-pbr/update-ru-ips.sh",
             "fi",
             "",
@@ -461,7 +461,6 @@ def build_apply_script(
             "    ifup awg0 || true",
             "    /etc/init.d/firewall restart || true",
             "    /etc/init.d/https-dns-proxy restart || true",
-            "    [ -x /etc/init.d/dnsmasq-v4only ] && /etc/init.d/dnsmasq-v4only restart || true",
             "    /etc/init.d/dnsmasq restart || true",
             "    /etc/init.d/odhcpd restart || true",
             "    /etc/init.d/cron restart || true",
@@ -481,9 +480,6 @@ def build_apply_script(
         lines.append("/etc/init.d/firewall restart")
     if "https-dns-proxy" in plan.triggers:
         lines.append("/etc/init.d/https-dns-proxy restart")
-    if "dnsmasq-v4only" in plan.triggers:
-        lines.append("/etc/init.d/dnsmasq-v4only enable")
-        lines.append("/etc/init.d/dnsmasq-v4only restart")
     if "dnsmasq" in plan.triggers:
         lines.append("/etc/init.d/dnsmasq restart")
         lines.append("/etc/init.d/odhcpd restart")
@@ -591,7 +587,6 @@ def main(argv: list[str]) -> int:
         "/etc/crontabs/root",
         "/etc/apk/repositories.d/customfeeds.list",
         "/etc/hotplug.d/iface/90-wol-arp",
-        "/etc/init.d/dnsmasq-v4only",
     ]
     apply_script = build_apply_script(plan, stage_dir, nonce, rollback_timeout, backup_paths)
 

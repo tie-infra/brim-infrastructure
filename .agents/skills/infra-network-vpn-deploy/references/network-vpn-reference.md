@@ -41,6 +41,7 @@
   - Only `br-lan` traffic is policy-routed; DNS (`53`/`853`) stays local (`dnsmasq-full` + `https-dns-proxy` Quad9 DNS10 DoH).
   - `@ru_ips` refreshes daily via `/etc/vpn-pbr/update-ru-ips.sh` (IPdeny).
   - `@ru_dns_ips4` is populated dynamically by `dhcp.ru_dns` `ipset` in `hosts/broom/config.json`.
+  - `@vpn_dns_ips4` is populated dynamically by `dhcp.vpn_dns` `ipset` (Google/Antigravity/YouTube) and evaluated **before** `@ru_dns_ips4` so `.ru` domains sharing Google Frontend IPs cannot poison Google/Antigravity routing.
   - LAN and `awg0` on `broom` are IPv4-only (`dhcpv6=disabled`, `ra=disabled`, `masq6=0`, no LAN IPv6/NAT66).
   - `@valve_sdr_ips` bypasses only `udp dport { 3478, 27015-27200 }` to avoid `awg0` 1300B MTU drops on 1328B Valve SDR probes and NAT mismatch on RU P2P game servers (e.g., Enshrouded); Unreal/EOS P2P UDP (`sport { 7777, 7778 }`, `dport { 3478, 7777, 7778 }`) also bypasses `awg0`.
 - **Wake-on-LAN bridge (`bram` → `broom` → LAN):**

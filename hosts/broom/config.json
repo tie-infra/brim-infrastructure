@@ -350,6 +350,34 @@
               "yastatic.net"
             ]
           }
+        },
+        {
+          "section": "vpn_dns",
+          "type": "ipset",
+          "options": {
+            "table_family": "inet",
+            "table": "vpn_pbr"
+          },
+          "lists": {
+            "name": [
+              "vpn_dns_ips4"
+            ],
+            "domain": [
+              "g.co",
+              "ggpht.com",
+              "google",
+              "google.com",
+              "googleapis.com",
+              "googleusercontent.com",
+              "googlevideo.com",
+              "gstatic.com",
+              "gvt1.com",
+              "gvt2.com",
+              "withgoogle.com",
+              "youtube.com",
+              "ytimg.com"
+            ]
+          }
         }
       ]
     },

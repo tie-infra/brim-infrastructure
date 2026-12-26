@@ -13,13 +13,13 @@
 
 buildGoModule rec {
   pname = "pufferpanel";
-  version = "3.0.6";
+  version = "3.0.9";
 
   src = fetchFromGitHub {
     owner = "PufferPanel";
     repo = "PufferPanel";
     rev = "v${version}";
-    hash = "sha256-h8DWaj/gVCS9UELmb9RdjHlL9vlsVYouDYWNPy6pIqQ=";
+    hash = "sha256-Qn/Z/yuJR8/1cNzEc6kVXlokewtDdraSPpjs7Lsce10=";
   };
 
   patches = [
@@ -42,7 +42,7 @@ buildGoModule rec {
 
     src = "${src}/client";
 
-    npmDepsHash = "sha256-Mx/DmHDJ8J8y9ec9JJ8nI8bnk8ueNBcIREMhXFiEbVI=";
+    npmDepsHash = "sha256-591GTQ9UulTRkHazpagrbd+QtmS0iqdsayDvjEHI25Q=";
 
     nativeBuildInputs = [ yarn ];
 
@@ -58,7 +58,7 @@ buildGoModule rec {
     go-swag
   ];
 
-  vendorHash = "sha256-GOHv3xaJKmO08pyeIb0jGn0eCx3quQITE8G18otKq/4=";
+  vendorHash = "sha256-2XR6YJjYwlCRcCi2Eb0GmnneMaxqcek71BNL3Qg444o=";
   proxyVendor = true;
 
   # Generate code for Swagger documentation endpoints (see web/swagger/docs.go).

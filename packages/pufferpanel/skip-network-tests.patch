@@ -28,7 +28,7 @@ diff --git a/web/tests/server_test.go b/web/tests/server_test.go
 index 022f0531..3275af9d 100644
 --- a/web/tests/server_test.go
 +++ b/web/tests/server_test.go
-@@ -459,6 +459,8 @@ func TestServers(t *testing.T) {
+@@ -461,6 +461,8 @@ func TestServers(t *testing.T) {
  			})
  
  			t.Run("InstallServer", func(t *testing.T) {
@@ -37,7 +37,7 @@ index 022f0531..3275af9d 100644
  				response := CallAPI("POST", "/api/servers/"+ServerId+"/install", nil, session)
  				if !assert.Equal(t, http.StatusAccepted, response.Code) {
  					return
-@@ -722,6 +724,8 @@ func TestServers(t *testing.T) {
+@@ -784,6 +786,8 @@ func TestServers(t *testing.T) {
  				})
  
  				t.Run("Run", func(t *testing.T) {
